@@ -1,0 +1,17 @@
+[
+  { "id": "prd_001", "name": "Oak Dining Table", "shortDescription": "Solid oak, seats 6",
+    "inStock": 4, "allowSellingWhenOutOfStock": false, "category": "furniture",
+    "priceList": { "gbpMinor": 49900, "eurMinor": 57900 } },
+  { "id": "prd_002", "name": "Noise-Cancelling Headphones", "shortDescription": "Over-ear, 30h battery",
+    "inStock": 0, "allowSellingWhenOutOfStock": true, "category": "electronics",
+    "priceList": { "gbpMinor": 19999, "eurMinor": 22999 } },
+  { "id": "prd_003", "name": "Desk Lamp", "shortDescription": "LED, dimmable",
+    "inStock": 25, "allowSellingWhenOutOfStock": false, "category": null,
+    "priceList": { "gbpMinor": 2999 } },
+  { "id": "prd_004", "name": "4K Monitor", "shortDescription": "27 inch IPS",
+    "inStock": 0, "allowSellingWhenOutOfStock": false, "category": "electronics",
+    "priceList": { "gbpMinor": 32900, "eurMinor": 37900 } },
+  { "id": "prd_005", "name": "Linen Armchair", "shortDescription": "Natural linen, beech legs",
+    "inStock": 2, "allowSellingWhenOutOfStock": false, "category": "furniture",
+    "priceList": { "eurMinor": 34900 } }
+]

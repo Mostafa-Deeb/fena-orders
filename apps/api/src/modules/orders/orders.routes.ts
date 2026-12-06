@@ -1,0 +1,34 @@
+import { Router } from 'express';
+import * as orders from './orders.service.js';
+import { createOrderSchema } from './orders.schemas.js';
+import { requestRefund, startPayment } from '../payments/payments.service.js';
+
+export const ordersRouter = Router();
+
+ordersRouter.post('/quote', async (req, res) => {
+  res.json(await orders.quote(createOrderSchema.parse(req.body)));
+});
+
+ordersRouter.post('/', async (req, res) => {
+  const body = createOrderSchema.parse(req.body);
+  res.status(201).json(await orders.createOrder(body, req.header('Idempotency-Key') ?? undefined));
+});
+
+ordersRouter.get('/', async (_req, res) => {
+  res.json(await orders.listOrders());
+});
+
+ordersRouter.get('/:id', async (req, res) => {
+  res.json(await orders.getOrder(req.params.id));
+});
+
+// Starts a payment and returns the bank redirect URL. The result arrives later by webhook.
+ordersRouter.post('/:id/payments', async (req, res) => {
+  res.status(201).json(await startPayment(req.params.id));
+});
+
+// Requests a full refund. 202: accepted, processed by the worker.
+ordersRouter.post('/:id/refund', async (req, res) => {
+  await requestRefund(req.params.id);
+  res.status(202).json({ accepted: true });
+});

@@ -1,0 +1,45 @@
+flowchart TB
+  subgraph Client
+    U["Customer browser<br/>React app"]
+  end
+
+  subgraph Entry["Entry points"]
+    CDN["CDN / static hosting<br/>React build"]
+    LB["Load balancer"]
+  end
+
+  subgraph App["Application - stateless, scaled horizontally"]
+    API["API instances x N<br/>Node.js + Express<br/>orders, pricing, payments, webhooks"]
+    W["Worker instances x N<br/>order expiry, emails, refunds"]
+    S["Scheduler<br/>sweeper every minute<br/>(runs inside the worker locally)"]
+  end
+
+  subgraph Data
+    DB[("PostgreSQL<br/>orders, payment attempts, webhook events,<br/>refunds, email outbox")]
+    Q[["Job queue<br/>pg-boss, stored in Postgres"]]
+  end
+
+  subgraph External["External services - simulated locally"]
+    BANK["Customer's bank<br/>(simulated bank page)"]
+    PSP["Payment provider<br/>(open banking)"]
+    ESP["Email provider"]
+  end
+
+  OBS["Logs, metrics, alerts"]
+
+  U -->|load app| CDN
+  U -->|"REST /api over HTTPS"| LB
+  LB --> API
+  API -->|"1. create order, update statuses (transactions)"| DB
+  API -->|"2. create payment, get bank redirect"| PSP
+  U -->|"3. approve or decline at the bank"| BANK
+  BANK --> PSP
+  PSP -->|"4. signed webhook: payment result"| LB
+  API -->|"5. after commit: expire-order, send-email, process-refund"| Q
+  S -->|"every minute: sweep"| Q
+  Q -->|"6. each job to exactly one worker"| W
+  W -->|"conditional updates"| DB
+  W -->|"7. send email, retry with backoff"| ESP
+  W -->|"7. refund, retry with backoff"| PSP
+  API -.-> OBS
+  W -.-> OBS

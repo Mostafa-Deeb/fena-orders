@@ -1,0 +1,22 @@
+/* Mobile-first; design is not a priority, consistency across screen sizes is. */
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; color: #1f2328; background: #f6f8fa; }
+.topbar { display: flex; gap: 1rem; align-items: center; justify-content: space-between;
+  padding: .75rem 1rem; background: #fff; border-bottom: 1px solid #d0d7de; flex-wrap: wrap; }
+.topbar nav { display: flex; gap: 1rem; }
+.topbar a { color: inherit; text-decoration: none; }
+.topbar a.active { font-weight: 600; text-decoration: underline; }
+.container { max-width: 1000px; margin: 0 auto; padding: 1rem; }
+.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 1rem; overflow: auto; }
+.card h3 { margin-top: 0; }
+.muted { color: #656d76; }
+.error { color: #cf222e; }
+button { padding: .5rem .9rem; border-radius: 6px; border: 1px solid #d0d7de; background: #fff; cursor: pointer; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.list { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.list li { display: grid; grid-template-columns: 1fr; gap: .25rem; background: #fff;
+  border: 1px solid #d0d7de; border-radius: 8px; padding: .75rem; }
+@media (min-width: 640px) { .list li { grid-template-columns: 6rem 1fr 7rem 6rem; align-items: center; } }
+.badge { font-size: .8rem; padding: .1rem .5rem; border-radius: 999px; background: #eaeef2; justify-self: start; }
+.badge.paid { background: #dafbe1; } .badge.expired { background: #ffebe9; } .badge.refunded { background: #fff8c5; }

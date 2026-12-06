@@ -1,0 +1,12 @@
+node_modules
+dist
+.env
+*.log
+coverage
+
+# editor / OS / local AI tool settings
+.DS_Store
+.vscode/
+.idea/
+.claude/
+CLAUDE.md
