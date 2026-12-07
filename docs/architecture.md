@@ -82,6 +82,7 @@ erDiagram
     uuid order_id FK
     text provider_payment_id UK
     text status
+    text redirect_url "returned again on a second click"
     timestamptz approval_expires_at
   }
   webhook_events {

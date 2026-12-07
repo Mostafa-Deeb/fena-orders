@@ -8,14 +8,24 @@ import type { PaymentWebhookEvent } from './payment.provider.js';
 /**
  * POST /api/orders/:id/payments -- start a payment. Does NOT charge anything.
  *
+ * Safe to call more than once: the order is the idempotency key. An order has at most one live payment, so
+ * "pay order X" again (double-click, or a retry after a lost response) returns the SAME bank link
+ * instead of 409. Otherwise a lost response would leave the customer stuck in 'processing' with no link.
+ *
  * TODO:
- *  1. Order must be payment_status='pending' and expires_at > now(), otherwise 409.
+ *  1. Load the order.
+ *       processing          -> return the live attempt's redirect_url (200, nothing new created)
+ *       pending, past expires_at (expiry job not run yet) -> expireOrder() now, then 409 order_expired,
+ *                              so the customer sees "expired" and the stock is released immediately
+ *       expired / paid / refund_pending / refunded -> 409 (order_expired or order_not_payable)
  *  2. provider.createPayment() -> { providerPaymentId, redirectUrl }.
  *     (Call the provider BEFORE opening a transaction: never hold row locks during an external call.)
  *  3. In ONE transaction:
  *       UPDATE orders SET payment_status='processing' WHERE id=$1 AND payment_status='pending' AND expires_at > now()
- *         -- 0 rows => someone else won (expired / already processing) => 409
- *       INSERT payment_attempts (status 'processing', approval_expires_at = now() + approval window)
+ *         -- 0 rows => another click won in the meantime, or the deadline just passed => go back to step 1's answers
+ *            (the loser's provider payment is never shown to anyone and lapses at the provider; a real
+ *            provider would also get a cancel call here)
+ *       INSERT payment_attempts (status 'processing', redirect_url, approval_expires_at = now() + approval window)
  *  4. Return { redirectUrl } -- the browser goes to the (simulated) bank.
  */
 export async function startPayment(_orderId: string): Promise<{ redirectUrl: string }> {

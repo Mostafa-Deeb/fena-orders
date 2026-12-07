@@ -89,6 +89,7 @@ CREATE TABLE payment_attempts (
   status               TEXT NOT NULL DEFAULT 'processing'
                        CHECK (status IN ('processing', 'succeeded', 'failed', 'timed_out')),
   failure_reason       TEXT NULL,
+  redirect_url         TEXT NOT NULL,                -- returned again if the customer clicks Pay twice
   amount_minor         BIGINT  NOT NULL,
   approval_expires_at  TIMESTAMPTZ NOT NULL,         -- customer must approve at the bank before this
   created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
