@@ -100,6 +100,9 @@ CREATE INDEX payment_attempts_order_idx ON payment_attempts (order_id, created_a
 CREATE UNIQUE INDEX payment_attempts_one_processing_idx ON payment_attempts (order_id) WHERE status = 'processing';
 -- Lets the sweeper find attempts whose approval window has passed.
 CREATE INDEX payment_attempts_processing_idx ON payment_attempts (approval_expires_at) WHERE status = 'processing';
+-- The attempt whose money paid the order. Any other money that arrives later is refunded automatically,
+-- so a customer refund must return exactly this payment.
+ALTER TABLE orders ADD COLUMN paid_attempt_id UUID NULL REFERENCES payment_attempts(id);
 
 -- Providers resend webhooks. Every event id is stored once; a repeat is ignored.
 CREATE TABLE webhook_events (
@@ -109,10 +112,15 @@ CREATE TABLE webhook_events (
   received_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Full refunds only => at most one per order. Processed by a worker job with retries.
+-- One refund per payment, processed by a worker job with retries. Two reasons:
+--   customer_request: the customer refunds a paid order (full refunds only => at most one per order)
+--   late_payment:     money arrived after we gave up on the payment (order expired, or already paid by a
+--                     newer attempt), so it is sent back automatically; the order itself doesn't change
 CREATE TABLE refunds (
   id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  order_id            UUID NOT NULL UNIQUE REFERENCES orders(id),
+  order_id            UUID NOT NULL REFERENCES orders(id),
+  payment_attempt_id  UUID NOT NULL UNIQUE REFERENCES payment_attempts(id),  -- a payment is refunded at most once
+  reason              TEXT NOT NULL CHECK (reason IN ('customer_request', 'late_payment')),
   amount_minor        BIGINT  NOT NULL,
   status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'succeeded', 'failed')),
   provider_refund_id  TEXT NULL,
@@ -121,6 +129,7 @@ CREATE TABLE refunds (
   created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
   completed_at        TIMESTAMPTZ NULL
 );
+CREATE UNIQUE INDEX refunds_one_customer_refund_idx ON refunds (order_id) WHERE reason = 'customer_request';
 
 -- Transactional outbox for emails: the row is written in the SAME transaction as the
 -- payment, so a confirmation can never be lost even if the queue/worker is down.

@@ -10,9 +10,9 @@ import {
   type ProcessRefundPayload,
   type SendOrderConfirmationPayload,
 } from './queue/jobs.js';
-import { processRefund, timeOutUnapprovedPayments } from './modules/payments/payments.service.js';
+import { processRefund, requeueStuckRefunds, timeOutUnapprovedPayments } from './modules/payments/payments.service.js';
 import { expireOrder, expireOverdueOrders } from './modules/orders/orders.service.js';
-import { deliverConfirmation, enqueueConfirmation } from './modules/notifications/notifications.service.js';
+import { deliverConfirmation, requeueStuckEmails } from './modules/notifications/notifications.service.js';
 
 const boss = await getBoss();
 
@@ -40,12 +40,10 @@ await boss.work(Jobs.Sweep, async () => {
   if (timedOut) console.log(`[sweep] ${timedOut} payments not approved in time`);
   const n = await expireOverdueOrders();
   if (n) console.log(`[sweep] expired ${n} overdue orders`);
-  const { rows } = await pool.query<{ id: string }>(
-    `SELECT id FROM email_notifications
-      WHERE status = 'pending' AND attempts = 0 AND created_at < now() - interval '2 minutes' LIMIT 100`,
-  );
-  // TODO: dead-letter: when pg-boss exhausts retries, mark the row 'failed' + alert (see docs).
-  for (const r of rows) await enqueueConfirmation(r.id);
+  const emails = await requeueStuckEmails();
+  if (emails) console.log(`[sweep] re-enqueued ${emails} confirmation emails`);
+  const refunds = await requeueStuckRefunds();
+  if (refunds) console.log(`[sweep] re-enqueued ${refunds} refunds`);
 });
 
 console.log('Worker started');

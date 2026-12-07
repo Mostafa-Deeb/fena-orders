@@ -31,7 +31,8 @@ erDiagram
   orders ||--|{ order_items : contains
   products ||--o{ order_items : "sold as"
   orders ||--o{ payment_attempts : "paid through"
-  orders ||--o| refunds : "refunded by"
+  orders ||--o{ refunds : "refunded by"
+  payment_attempts ||--o| refunds : "returned by"
   orders ||--o| email_notifications : "confirmed by"
 
   customers {
@@ -90,7 +91,9 @@ erDiagram
   }
   refunds {
     uuid id PK
-    uuid order_id FK,UK "one per order"
+    uuid order_id FK
+    uuid payment_attempt_id FK,UK "one per payment"
+    text reason "customer_request or late_payment"
     text status
     int attempts
   }
@@ -139,6 +142,10 @@ worker with retries. It can't delay or undo the payment, and it can't be lost.
 
 **Refund.** The API sets `refund_pending` and enqueues a job, then replies immediately. A worker calls the
 provider and retries on failure. When it succeeds the order becomes `refunded` and the items are restocked.
+
+**Late payment.** If the bank's success arrives after we gave up on the payment, and the order is still
+`pending`, it is accepted as paid. If the order has expired, or was already paid by a newer attempt, that
+money is refunded automatically through the same refund worker, and the order doesn't change.
 
 ## Local vs production
 

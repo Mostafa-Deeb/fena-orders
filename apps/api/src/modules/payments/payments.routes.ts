@@ -6,6 +6,12 @@ import { simulateBankDecision, type PaymentWebhookEvent } from './payment.provid
 import { handlePaymentWebhook } from './payments.service.js';
 import { verifyWebhook } from './webhook-signature.js';
 
+const webhookEventSchema = z.object({
+  id: z.string().min(1),
+  type: z.enum(['payment.succeeded', 'payment.failed']),
+  data: z.object({ providerPaymentId: z.string().min(1), reason: z.string().optional() }),
+});
+
 /** Incoming webhooks from the payment provider. */
 export const webhooksRouter = Router();
 
@@ -14,7 +20,7 @@ webhooksRouter.post('/payments', async (req, res) => {
   if (!rawBody || !verifyWebhook(rawBody, req.header('X-Signature'), config.webhookSecret)) {
     throw new DomainError('invalid_signature', 'Webhook signature is invalid', 401);
   }
-  await handlePaymentWebhook(req.body as PaymentWebhookEvent);
+  await handlePaymentWebhook(webhookEventSchema.parse(req.body) as PaymentWebhookEvent);
   res.json({ received: true });
 });
 

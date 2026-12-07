@@ -1,91 +1,329 @@
 /**
  * Payments and refunds. Every state change is a conditional UPDATE, so the webhook, the sweeper,
  * the expiry job and several API instances can never both "win" the same order.
+ *
+ * Lock order, to avoid deadlocks: payment attempt -> order -> products. Every function that locks more
+ * than one of these locks them in that order.
  */
-import { notImplemented } from '../../domain/errors.js';
+import { config } from '../../config.js';
+import { pool, withTransaction, type Queryable } from '../../db/pool.js';
+import { DomainError, notFound } from '../../domain/errors.js';
+import type { PaymentAttemptStatus, PaymentStatus, RefundReason } from '../../domain/types.js';
+import { getBoss } from '../../queue/boss.js';
+import { Jobs, type ProcessRefundPayload } from '../../queue/jobs.js';
+import { createConfirmationOutboxRow, enqueueConfirmation } from '../notifications/notifications.service.js';
+import { expireOrder, restockOrderItems } from '../orders/orders.service.js';
+import * as provider from './payment.provider.js';
 import type { PaymentWebhookEvent } from './payment.provider.js';
+
+/** Refund retries: pg-boss retries this many times; we stop calling the provider after 1 + this many tries. */
+export const REFUND_RETRY_LIMIT = 5;
+const REFUND_MAX_ATTEMPTS = REFUND_RETRY_LIMIT + 1;
+
+const orderExpired = () => new DomainError('order_expired', 'This order has expired. Please place a new order.', 409);
+
+// --- start a payment ------------------------------------------------------------------------
 
 /**
  * POST /api/orders/:id/payments -- start a payment. Does NOT charge anything.
  *
  * Safe to call more than once: the order is the idempotency key. An order has at most one live payment, so
  * "pay order X" again (double-click, or a retry after a lost response) returns the SAME bank link
- * instead of 409. Otherwise a lost response would leave the customer stuck in 'processing' with no link.
- *
- * TODO:
- *  1. Load the order.
- *       processing          -> return the live attempt's redirect_url (200, nothing new created)
- *       pending, past expires_at (expiry job not run yet) -> expireOrder() now, then 409 order_expired,
- *                              so the customer sees "expired" and the stock is released immediately
- *       expired / paid / refund_pending / refunded -> 409 (order_expired or order_not_payable)
- *  2. provider.createPayment() -> { providerPaymentId, redirectUrl }.
- *     (Call the provider BEFORE opening a transaction: never hold row locks during an external call.)
- *  3. In ONE transaction:
- *       UPDATE orders SET payment_status='processing' WHERE id=$1 AND payment_status='pending' AND expires_at > now()
- *         -- 0 rows => another click won in the meantime, or the deadline just passed => go back to step 1's answers
- *            (the loser's provider payment is never shown to anyone and lapses at the provider; a real
- *            provider would also get a cancel call here)
- *       INSERT payment_attempts (status 'processing', redirect_url, approval_expires_at = now() + approval window)
- *  4. Return { redirectUrl } -- the browser goes to the (simulated) bank.
+ * (`created: false`) instead of 409. Otherwise a lost response would leave the customer stuck in
+ * 'processing' with no link.
  */
-export async function startPayment(_orderId: string): Promise<{ redirectUrl: string }> {
-  throw notImplemented('startPayment');
+export async function startPayment(orderId: string): Promise<{ redirectUrl: string; created: boolean }> {
+  const order = await loadPaymentState(pool, orderId);
+  if (order.paymentStatus !== 'pending' || order.overdue) return answerExistingState(orderId, order);
+
+  // Call the provider BEFORE opening a transaction: never hold row locks during an external call.
+  const payment = await provider.createPayment(orderId, order.totalMinor);
+
+  const won = await withTransaction(async (db) => {
+    // Only from 'pending' and only before the deadline. The expiry job uses the opposite conditions on the
+    // same row, so if both run at the same instant exactly one wins.
+    const { rowCount } = await db.query(
+      `UPDATE orders SET payment_status = 'processing', updated_at = now()
+        WHERE id = $1 AND payment_status = 'pending' AND expires_at > now()`,
+      [orderId],
+    );
+    if (rowCount === 0) return false;
+    await db.query(
+      `INSERT INTO payment_attempts (order_id, provider_payment_id, redirect_url, amount_minor, approval_expires_at)
+       VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))`,
+      [orderId, payment.providerPaymentId, payment.redirectUrl, order.totalMinor, config.paymentApprovalWindowSeconds],
+    );
+    return true;
+  });
+  if (won) return { redirectUrl: payment.redirectUrl, created: true };
+
+  // Another click won in the meantime (or the deadline just passed). Our provider payment is never shown to
+  // anyone and lapses at the provider; a real provider would also get a cancel call here.
+  return answerExistingState(orderId, await loadPaymentState(pool, orderId));
 }
+
+interface PaymentState {
+  paymentStatus: PaymentStatus;
+  overdue: boolean;
+  totalMinor: number;
+  liveRedirectUrl: string | null;
+}
+
+async function loadPaymentState(db: Queryable, orderId: string): Promise<PaymentState> {
+  const { rows } = await db.query<PaymentState>(
+    `SELECT o.payment_status AS "paymentStatus", o.expires_at <= now() AS overdue, o.total_minor AS "totalMinor",
+            (SELECT a.redirect_url FROM payment_attempts a
+              WHERE a.order_id = o.id AND a.status = 'processing') AS "liveRedirectUrl"
+       FROM orders o WHERE o.id = $1`,
+    [orderId],
+  );
+  if (!rows[0]) throw notFound('Order');
+  return rows[0];
+}
+
+/** What a Pay click gets when we can't (or don't need to) start a new payment. Creates nothing. */
+async function answerExistingState(orderId: string, order: PaymentState) {
+  if (order.paymentStatus === 'processing' && order.liveRedirectUrl) {
+    return { redirectUrl: order.liveRedirectUrl, created: false };
+  }
+  if (order.paymentStatus === 'pending' && order.overdue) {
+    // The expiry job hasn't run yet. Expire now, so the customer sees it and the stock is released at once.
+    await expireOrder(orderId);
+    throw orderExpired();
+  }
+  if (order.paymentStatus === 'expired') throw orderExpired();
+  throw new DomainError('order_not_payable', `This order can't be paid (it is ${order.paymentStatus})`, 409);
+}
+
+// --- webhook --------------------------------------------------------------------------------
 
 /**
  * POST /api/webhooks/payments -- the provider tells us the result. Signature already verified by the route.
  *
- * TODO, all in ONE transaction:
- *  1. INSERT INTO webhook_events (provider_event_id ...) ON CONFLICT DO NOTHING
- *       -- 0 rows => already handled this event => return (still reply 200, or the provider keeps resending)
- *  2. Find the attempt by provider_payment_id. Unknown id => log and return.
- *  3. payment.succeeded:
- *       UPDATE payment_attempts SET status='succeeded' WHERE ... AND status='processing'
- *       UPDATE orders SET payment_status='paid', status='confirmed', paid_at=now()
- *         WHERE id=$1 AND payment_status='processing'
- *       customers.completed_orders_count + 1 ; createConfirmationOutboxRow()
- *       (If the attempt had already timed out: money arrived late. Documented: production would auto-refund.)
- *  4. payment.failed:
- *       attempt -> 'failed' (+ reason) ; order back to payment_status='pending' (customer may retry until expiry)
- *  After commit: enqueueConfirmation() for the success case.
+ * Everything happens in ONE transaction, so recording the event and applying it succeed or fail together:
+ * if we crash halfway, both roll back, we don't reply 200, and the provider resends.
+ *
+ * Success rule: the first money to arrive pays the order, whether or not it is late. Any other money (the
+ * order expired, or was already paid by another attempt) is refunded automatically.
  */
-export async function handlePaymentWebhook(_event: PaymentWebhookEvent): Promise<void> {
-  throw notImplemented('handlePaymentWebhook');
+export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<void> {
+  const after = await withTransaction(async (db): Promise<{ notificationId?: string; refundId?: string }> => {
+    // Duplicates: each event id is stored once. Two copies at the same instant: the second waits on the
+    // first's key, then inserts nothing.
+    const { rowCount } = await db.query(
+      `INSERT INTO webhook_events (provider_event_id, type, payload) VALUES ($1, $2, $3)
+       ON CONFLICT (provider_event_id) DO NOTHING`,
+      [event.id, event.type, JSON.stringify(event)],
+    );
+    if (rowCount === 0) return {}; // already handled; the route still replies 200
+
+    // Lock the attempt first (see the lock order at the top), so the sweeper can't time it out meanwhile.
+    const { rows } = await db.query<{ id: string; order_id: string; status: PaymentAttemptStatus }>(
+      `SELECT id, order_id, status FROM payment_attempts WHERE provider_payment_id = $1 FOR UPDATE`,
+      [event.data.providerPaymentId],
+    );
+    const attempt = rows[0];
+    if (!attempt) {
+      console.error(`[payments] webhook for unknown payment ${event.data.providerPaymentId}`); // production: alert
+      return {};
+    }
+
+    if (event.type === 'payment.failed') {
+      // A failure after we already timed the attempt out changes nothing.
+      const failed = await db.query(
+        `UPDATE payment_attempts SET status = 'failed', failure_reason = $2, updated_at = now()
+          WHERE id = $1 AND status = 'processing'`,
+        [attempt.id, event.data.reason ?? 'unknown'],
+      );
+      if (failed.rowCount === 1) {
+        // Back to pending: the customer can try again until the order's deadline.
+        await db.query(
+          `UPDATE orders SET payment_status = 'pending', updated_at = now()
+            WHERE id = $1 AND payment_status = 'processing'`,
+          [attempt.order_id],
+        );
+      }
+      return {};
+    }
+
+    // payment.succeeded
+    if (attempt.status !== 'processing' && attempt.status !== 'timed_out') {
+      console.warn(`[payments] success for attempt ${attempt.id} that is already ${attempt.status}; ignored`);
+      return {};
+    }
+    await db.query(`UPDATE payment_attempts SET status = 'succeeded', updated_at = now() WHERE id = $1`, [attempt.id]);
+
+    const paid = await db.query<{ customer_id: string }>(
+      `UPDATE orders SET payment_status = 'paid', status = 'confirmed', paid_at = now(), paid_attempt_id = $2,
+                         updated_at = now()
+        WHERE id = $1 AND payment_status IN ('pending', 'processing')
+        RETURNING customer_id`,
+      [attempt.order_id, attempt.id],
+    );
+    if (paid.rows[0]) {
+      // Counted exactly once: in the same transaction as the status change, and only if it happened.
+      await db.query(
+        `UPDATE customers SET completed_orders_count = completed_orders_count + 1 WHERE id = $1`,
+        [paid.rows[0].customer_id],
+      );
+      return { notificationId: await createConfirmationOutboxRow(db, attempt.order_id) };
+    }
+
+    // The order is expired or already paid: this money can't be used, so it goes back automatically.
+    return { refundId: await createRefund(db, attempt.order_id, attempt.id, 'late_payment') };
+  });
+
+  // After commit, never inside the transaction. If these fail, the sweeper re-enqueues the rows.
+  if (after.notificationId) await enqueueConfirmation(after.notificationId).catch(logEnqueueError);
+  if (after.refundId) await enqueueRefund(after.refundId).catch(logEnqueueError);
 }
 
+// --- approval timeout -----------------------------------------------------------------------
+
 /**
- * Sweeper (worker, every minute): the customer never approved at the bank.
+ * Sweeper (worker, every minute): the customer never approved at the bank within the window.
+ * The attempt times out and the order goes back to 'pending'. If its 10 minutes have also passed, the
+ * expiry sweep (next step of the same run) expires it. So clicking Pay always gives the customer 15 minutes
+ * from the click, even past the 10-minute deadline.
  *
- * TODO: attempts with status='processing' AND approval_expires_at <= now()
- *   -> attempt 'timed_out', order back to 'pending' (same conditional-update pattern).
- *   If the order's 10 minutes have also passed, the expiry sweep then expires it.
+ * Production: before timing out, ask the provider for the payment's status (GET payment). A customer who
+ * approved at 14:59 but whose webhook was delayed would then be paid, not refunded. Here the simulated
+ * provider sends webhooks instantly, and a late success is refunded automatically, so no money is lost.
  */
 export async function timeOutUnapprovedPayments(): Promise<number> {
-  throw notImplemented('timeOutUnapprovedPayments');
+  // One statement: attempt and order change together. Locks attempts, then orders (the lock order above).
+  const { rowCount } = await pool.query(
+    `WITH timed_out AS (
+       UPDATE payment_attempts SET status = 'timed_out', updated_at = now()
+        WHERE status = 'processing' AND approval_expires_at <= now()
+        RETURNING order_id
+     )
+     UPDATE orders SET payment_status = 'pending', updated_at = now()
+      WHERE id IN (SELECT order_id FROM timed_out) AND payment_status = 'processing'`,
+  );
+  return rowCount ?? 0;
 }
 
+// --- refunds --------------------------------------------------------------------------------
+
 /**
- * POST /api/orders/:id/refund -- request a full refund. Replies immediately; the worker does the work.
- *
- * TODO, in ONE transaction:
- *   UPDATE orders SET payment_status='refund_pending' WHERE id=$1 AND payment_status='paid'  -- 0 rows => 409
- *   INSERT refunds (amount = total) -- UNIQUE(order_id) blocks a second refund
- * After commit: enqueue Jobs.ProcessRefund { refundId } with retries + backoff.
+ * POST /api/orders/:id/refund -- request a full refund. The route replies 202 immediately; the worker does
+ * the work. Safe to call more than once, like startPayment: an order that is already 'refund_pending' or
+ * 'refunded' also gets 202 ("already requested") and nothing new is created.
  */
-export async function requestRefund(_orderId: string): Promise<void> {
-  throw notImplemented('requestRefund');
+export async function requestRefund(orderId: string): Promise<void> {
+  const refundId = await withTransaction(async (db) => {
+    const { rows } = await db.query<{ paid_attempt_id: string }>(
+      `UPDATE orders SET payment_status = 'refund_pending', updated_at = now()
+        WHERE id = $1 AND payment_status = 'paid'
+        RETURNING paid_attempt_id`,
+      [orderId],
+    );
+    if (!rows[0]) {
+      const { paymentStatus } = await loadPaymentState(db, orderId); // 404 if the order doesn't exist
+      if (paymentStatus === 'refund_pending' || paymentStatus === 'refunded') return null; // already requested
+      throw new DomainError('order_not_refundable', 'Only paid orders can be refunded', 409);
+    }
+    // A unique index allows one customer refund per order: the database's last line of defence.
+    return createRefund(db, orderId, rows[0].paid_attempt_id, 'customer_request');
+  });
+  if (refundId) await enqueueRefund(refundId).catch(logEnqueueError);
+}
+
+async function createRefund(db: Queryable, orderId: string, attemptId: string, reason: RefundReason): Promise<string> {
+  const { rows } = await db.query<{ id: string }>(
+    `INSERT INTO refunds (order_id, payment_attempt_id, reason, amount_minor)
+     SELECT $1, id, $3, amount_minor FROM payment_attempts WHERE id = $2
+     RETURNING id`,
+    [orderId, attemptId, reason],
+  );
+  return rows[0]!.id;
+}
+
+/** Queues the refund job: about 10s, 20s, 40s, 80s, 160s between retries (~5 minutes in total). */
+export async function enqueueRefund(refundId: string): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(Jobs.ProcessRefund, { refundId } satisfies ProcessRefundPayload, {
+    singletonKey: refundId,
+    retryLimit: REFUND_RETRY_LIMIT,
+    retryDelay: 10,
+    retryBackoff: true,
+  });
 }
 
 /**
  * Worker handler for Jobs.ProcessRefund. Throwing => pg-boss retries with backoff.
  *
- * TODO:
- *  - Skip if the refund is no longer 'pending' (job ran twice).
- *  - provider.refund() OUTSIDE any transaction; on error: attempts+1, last_error, rethrow.
- *  - On success, in ONE transaction: refund 'succeeded' + provider_refund_id + completed_at;
- *    order payment_status='refunded', status='refunded', refunded_at=now(); restock items (assumption).
- *  - Retries exhausted => refund 'failed' + alert (dead letter, see docs).
+ * Never refunds twice, in three layers:
+ *  - the job ran twice (pg-boss delivers at least once): skip if the refund is no longer 'pending'
+ *  - the customer clicked twice: requestRefund only creates one refund
+ *  - the worker crashed AFTER the provider refunded but BEFORE we saved it: the retry still sees 'pending'
+ *    and calls the provider again. Only the provider can catch this, so every call sends the refund id as
+ *    its idempotency key: the same key returns the refund already made instead of sending money again.
  */
-export async function processRefund(_refundId: string): Promise<void> {
-  throw notImplemented('processRefund');
+export async function processRefund(refundId: string): Promise<void> {
+  const { rows } = await pool.query<{
+    status: string; reason: RefundReason; order_id: string; amount_minor: number; provider_payment_id: string;
+  }>(
+    `SELECT r.status, r.reason, r.order_id, r.amount_minor, a.provider_payment_id
+       FROM refunds r JOIN payment_attempts a ON a.id = r.payment_attempt_id
+      WHERE r.id = $1`,
+    [refundId],
+  );
+  const refund = rows[0];
+  if (!refund || refund.status !== 'pending') return;
+
+  let providerRefundId: string;
+  try {
+    // OUTSIDE any transaction: never hold row locks during an external call.
+    ({ providerRefundId } = await provider.refund(refund.provider_payment_id, refund.amount_minor, refundId));
+  } catch (err) {
+    const { rows: updated } = await pool.query<{ attempts: number }>(
+      `UPDATE refunds SET attempts = attempts + 1, last_error = $2 WHERE id = $1 AND status = 'pending'
+       RETURNING attempts`,
+      [refundId, (err as Error).message],
+    );
+    if (updated[0] && updated[0].attempts >= REFUND_MAX_ATTEMPTS) {
+      // Give up. A customer refund leaves the order 'refund_pending': the customer is still owed the money,
+      // so it must not look finished.
+      await pool.query(`UPDATE refunds SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [refundId]);
+      console.error(`[refunds] refund ${refundId} failed after ${REFUND_MAX_ATTEMPTS} attempts`); // production: alert
+      return;
+    }
+    throw err; // pg-boss retries with backoff
+  }
+
+  await withTransaction(async (db) => {
+    const done = await db.query(
+      `UPDATE refunds SET status = 'succeeded', provider_refund_id = $2, attempts = attempts + 1,
+                          completed_at = now()
+        WHERE id = $1 AND status = 'pending'`,
+      [refundId, providerRefundId],
+    );
+    if (done.rowCount === 0 || refund.reason !== 'customer_request') return;
+    // A late-payment refund only returns that money; the order keeps its status and stock.
+    const order = await db.query(
+      `UPDATE orders SET payment_status = 'refunded', status = 'refunded', refunded_at = now(), updated_at = now()
+        WHERE id = $1 AND payment_status = 'refund_pending'`,
+      [refund.order_id],
+    );
+    if (order.rowCount === 1) await restockOrderItems(db, refund.order_id);
+  });
+}
+
+/**
+ * Sweeper: refunds still 'pending' with no job (e.g. the enqueue after commit failed) are queued again.
+ * Only never-attempted ones: a refund with attempts > 0 already has a job waiting to retry.
+ */
+export async function requeueStuckRefunds(): Promise<number> {
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT id FROM refunds
+      WHERE status = 'pending' AND attempts = 0 AND created_at < now() - interval '2 minutes' LIMIT 100`,
+  );
+  for (const { id } of rows) await enqueueRefund(id);
+  return rows.length;
+}
+
+function logEnqueueError(err: unknown) {
+  console.error('[payments] enqueue failed; the sweeper will retry it', err);
 }

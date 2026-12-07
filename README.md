@@ -43,11 +43,11 @@ docs/                architecture diagram and notes
 |---|---|---|
 | GET  | /api/products | Browse products |
 | POST | /api/orders/quote | Price preview (review screen) |
-| POST | /api/orders | Create order (`Idempotency-Key` header) |
+| POST | /api/orders | Create order. Optional `Idempotency-Key` header: a repeat returns the same order |
 | GET  | /api/orders | List orders |
 | GET  | /api/orders/:id | Order details, statuses, attempts |
-| POST | /api/orders/:id/payments | Start a payment, returns the bank redirect URL |
-| POST | /api/orders/:id/refund | Request a full refund (processed by the worker) |
+| POST | /api/orders/:id/payments | Start a payment, returns the bank redirect URL (a repeat returns the same link) |
+| POST | /api/orders/:id/refund | Request a full refund, 202 (processed by the worker; a repeat is accepted, not duplicated) |
 | POST | /api/webhooks/payments | Payment result from the provider (signed) |
 | POST | /api/simulated-bank/payments/:providerPaymentId/decision | Local simulation: the customer approves or declines at the bank |
 

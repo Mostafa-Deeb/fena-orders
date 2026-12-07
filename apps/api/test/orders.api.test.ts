@@ -3,52 +3,12 @@
  * Run `npm run db:up` first.
  */
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createApp } from '../src/app.js';
+import { describe, expect, it } from 'vitest';
 import { pool } from '../src/db/pool.js';
-import { migrate } from '../src/db/migrate.js';
-import { seed } from '../src/db/seed.js';
 import { expireOrder, expireOverdueOrders } from '../src/modules/orders/orders.service.js';
-import { stopBoss } from '../src/queue/boss.js';
+import { app, countOrders, makeOverdue, oliviaOrder, stockOf, useTestDatabase } from './helpers.js';
 
-const app = createApp();
-
-beforeAll(async () => {
-  await migrate();
-});
-// Every test starts from the seed data: no orders, original stock and counters.
-beforeEach(async () => {
-  await pool.query(`TRUNCATE customers, discount_coupons, products, orders, order_items, payment_attempts,
-                             webhook_events, refunds, email_notifications CASCADE`);
-  await seed();
-});
-afterAll(async () => {
-  await stopBoss();
-  await pool.end();
-});
-
-// --- helpers --------------------------------------------------------------------------------
-
-const oliviaOrder = {
-  email: 'olivia@example.com',
-  couponCode: 'SOFA20',
-  items: [{ productId: 'prd_001', quantity: 1 }, { productId: 'prd_003', quantity: 2 }],
-};
-
-async function stockOf(productId: string): Promise<number> {
-  const { rows } = await pool.query<{ in_stock: number }>(`SELECT in_stock FROM products WHERE id = $1`, [productId]);
-  return rows[0]!.in_stock;
-}
-
-async function countOrders(): Promise<number> {
-  const { rows } = await pool.query<{ n: number }>(`SELECT count(*) AS n FROM orders`);
-  return rows[0]!.n;
-}
-
-/** Moves an order's deadline into the past, as if its 10 minutes had passed. */
-async function makeOverdue(orderId: string): Promise<void> {
-  await pool.query(`UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = $1`, [orderId]);
-}
+useTestDatabase();
 
 describe('API smoke', () => {
   it('GET /health', async () => {
@@ -225,17 +185,4 @@ describe('order expiry', () => {
     const statuses = await pool.query(`SELECT id, payment_status FROM orders WHERE id = ANY($1)`, [[a, b]]);
     expect(Object.fromEntries(statuses.rows.map((r) => [r.id, r.payment_status]))).toEqual({ [a]: 'expired', [b]: 'pending' });
   });
-});
-
-describe('payments and refunds', () => {
-  it.todo('starting a payment -> processing + attempt row; starting a second one -> 409');
-  it.todo('starting a payment after expires_at is rejected even if the expiry job has not run');
-  it.todo('webhook with a bad signature -> 401, order unchanged');
-  it.todo('webhook payment.succeeded -> paid/confirmed, completed count +1, one pending email row');
-  it.todo('same webhook event delivered twice -> handled once');
-  it.todo('webhook payment.failed -> order back to pending, customer can retry');
-  it.todo('unapproved payment past its approval window -> timed out, order back to pending');
-  it.todo('email provider failure does not change the paid order; notification is retried');
-  it.todo('refund: only for paid orders -> refund_pending -> worker -> refunded; second refund rejected');
-  it.todo('refund provider failure is retried and the order stays refund_pending until it succeeds');
 });

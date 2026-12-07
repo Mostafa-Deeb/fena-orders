@@ -25,11 +25,13 @@ ordersRouter.get('/:id', async (req, res) => {
 });
 
 // Starts a payment and returns the bank redirect URL. The result arrives later by webhook.
+// 201 when a payment was started, 200 when one was already in progress (same link returned).
 ordersRouter.post('/:id/payments', async (req, res) => {
-  res.status(201).json(await startPayment(req.params.id));
+  const { redirectUrl, created } = await startPayment(req.params.id);
+  res.status(created ? 201 : 200).json({ redirectUrl });
 });
 
-// Requests a full refund. 202: accepted, processed by the worker.
+// Requests a full refund. 202: accepted, processed by the worker (also when it was already requested).
 ordersRouter.post('/:id/refund', async (req, res) => {
   await requestRefund(req.params.id);
   res.status(202).json({ accepted: true });

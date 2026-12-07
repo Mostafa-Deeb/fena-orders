@@ -36,6 +36,7 @@ export type OrderStatus = 'awaiting_payment' | 'confirmed' | 'cancelled' | 'refu
 export type PaymentStatus = 'pending' | 'processing' | 'paid' | 'expired' | 'refund_pending' | 'refunded';
 export type PaymentAttemptStatus = 'processing' | 'succeeded' | 'failed' | 'timed_out';
 export type RefundStatus = 'pending' | 'succeeded' | 'failed';
+export type RefundReason = 'customer_request' | 'late_payment';
 
 export interface OrderLineInput {
   productId: string;

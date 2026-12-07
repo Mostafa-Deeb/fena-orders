@@ -51,9 +51,31 @@ async function sendWebhook(event: PaymentWebhookEvent) {
   }
 }
 
-/** Refund call made by the worker. Fails randomly so the retries can be demonstrated. */
-export async function refund(providerPaymentId: string, _amountMinor: number) {
+// Refunds already made, by idempotency key. A real provider stores these durably; here they live in the
+// worker's memory, so a worker restart forgets them (simulation only).
+const refundsByKey = new Map<string, { providerRefundId: string; providerPaymentId: string }>();
+
+/**
+ * Refund call made by the worker. `idempotencyKey` (our refund id) makes retries safe: the same key returns
+ * the refund already made instead of sending the money again, like real providers.
+ * It fails randomly in two ways, so retries can be demonstrated:
+ *  - before refunding (nothing happened, a retry is simply needed)
+ *  - AFTER refunding, with the response lost (a timeout). This is the dangerous case: without the
+ *    idempotency key, the retry would refund the customer a second time.
+ */
+export async function refund(providerPaymentId: string, _amountMinor: number, idempotencyKey: string) {
   await new Promise((r) => setTimeout(r, 300));
-  if (Math.random() < config.refundFailureRate) throw new Error('simulated provider timeout');
-  return { providerRefundId: `sim_ref_${providerPaymentId.slice(8, 16)}_${Date.now()}` };
+  const existing = refundsByKey.get(idempotencyKey);
+  if (existing) return { providerRefundId: existing.providerRefundId };
+
+  if (Math.random() < config.refundFailureRate / 2) throw new Error('simulated provider error (nothing refunded)');
+  const made = { providerRefundId: `sim_ref_${randomUUID()}`, providerPaymentId };
+  refundsByKey.set(idempotencyKey, made);
+  if (Math.random() < config.refundFailureRate / 2) throw new Error('simulated timeout (refund made, response lost)');
+  return { providerRefundId: made.providerRefundId };
+}
+
+/** Test helper: how many refunds the simulated provider has made for one payment. */
+export function simulatedRefundCount(providerPaymentId: string): number {
+  return [...refundsByKey.values()].filter((r) => r.providerPaymentId === providerPaymentId).length;
 }
