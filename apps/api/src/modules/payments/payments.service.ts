@@ -12,7 +12,7 @@ import type { PaymentAttemptStatus, PaymentStatus, RefundReason } from '../../do
 import { getBoss } from '../../queue/boss.js';
 import { Jobs, type ProcessRefundPayload } from '../../queue/jobs.js';
 import { createConfirmationOutboxRow, enqueueConfirmation } from '../notifications/notifications.service.js';
-import { expireOrder, restockOrderItems } from '../orders/orders.service.js';
+import { expireOrder, expireOrderInTransaction, restockOrderItems } from '../orders/orders.service.js';
 import * as provider from './payment.provider.js';
 import type { PaymentWebhookEvent } from './payment.provider.js';
 
@@ -135,14 +135,7 @@ export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<
           WHERE id = $1 AND status = 'processing'`,
         [attempt.id, event.data.reason ?? 'unknown'],
       );
-      if (failed.rowCount === 1) {
-        // Back to pending: the customer can try again until the order's deadline.
-        await db.query(
-          `UPDATE orders SET payment_status = 'pending', updated_at = now()
-            WHERE id = $1 AND payment_status = 'processing'`,
-          [attempt.order_id],
-        );
-      }
+      if (failed.rowCount === 1) await endUnsuccessfulPayment(db, attempt.order_id);
       return {};
     }
 
@@ -181,27 +174,52 @@ export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<
 // --- approval timeout -----------------------------------------------------------------------
 
 /**
+ * A payment attempt failed or timed out. Call inside the transaction that ended the attempt.
+ * The order goes back to 'pending' so the customer can try again, or, if its 10 minutes have already
+ * passed, it expires right here (stock released, abandoned +1) instead of showing 'pending' until the
+ * next sweep. Both updates are in the caller's transaction, so nobody ever sees the in-between 'pending'.
+ */
+async function endUnsuccessfulPayment(db: Queryable, orderId: string): Promise<void> {
+  const { rowCount } = await db.query(
+    `UPDATE orders SET payment_status = 'pending', updated_at = now() WHERE id = $1 AND payment_status = 'processing'`,
+    [orderId],
+  );
+  if (rowCount === 1) await expireOrderInTransaction(db, orderId); // only expires it if overdue
+}
+
+/**
  * Sweeper (worker, every minute): the customer never approved at the bank within the window.
- * The attempt times out and the order goes back to 'pending'. If its 10 minutes have also passed, the
- * expiry sweep (next step of the same run) expires it. So clicking Pay always gives the customer 15 minutes
- * from the click, even past the 10-minute deadline.
+ * The attempt times out and the order goes back to 'pending', or expires at once if its 10 minutes have
+ * also passed. So clicking Pay always gives the customer 15 minutes from the click, even past the
+ * 10-minute deadline.
  *
  * Production: before timing out, ask the provider for the payment's status (GET payment). A customer who
  * approved at 14:59 but whose webhook was delayed would then be paid, not refunded. Here the simulated
  * provider sends webhooks instantly, and a late success is refunded automatically, so no money is lost.
  */
 export async function timeOutUnapprovedPayments(): Promise<number> {
-  // One statement: attempt and order change together. Locks attempts, then orders (the lock order above).
-  const { rowCount } = await pool.query(
-    `WITH timed_out AS (
-       UPDATE payment_attempts SET status = 'timed_out', updated_at = now()
-        WHERE status = 'processing' AND approval_expires_at <= now()
-        RETURNING order_id
-     )
-     UPDATE orders SET payment_status = 'pending', updated_at = now()
-      WHERE id IN (SELECT order_id FROM timed_out) AND payment_status = 'processing'`,
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT id FROM payment_attempts WHERE status = 'processing' AND approval_expires_at <= now()
+      ORDER BY approval_expires_at LIMIT 500`,
   );
-  return rowCount ?? 0;
+  let count = 0;
+  for (const { id } of rows) {
+    // One transaction per attempt: attempt, order (and stock, if it expires) change together.
+    // Locks the attempt, then the order, then products (the lock order above).
+    const timedOut = await withTransaction(async (db) => {
+      const { rows: ended } = await db.query<{ order_id: string }>(
+        `UPDATE payment_attempts SET status = 'timed_out', updated_at = now()
+          WHERE id = $1 AND status = 'processing' AND approval_expires_at <= now()
+          RETURNING order_id`,
+        [id],
+      );
+      if (!ended[0]) return false; // the webhook got there first
+      await endUnsuccessfulPayment(db, ended[0].order_id);
+      return true;
+    });
+    if (timedOut) count++;
+  }
+  return count;
 }
 
 // --- refunds --------------------------------------------------------------------------------

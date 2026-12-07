@@ -12,6 +12,8 @@ export const config = {
   /** Where the simulated provider sends webhooks, and where the simulated bank page lives. */
   publicApiUrl: process.env.PUBLIC_API_URL ?? 'http://localhost:3000',
   webUrl: process.env.WEB_URL ?? 'http://localhost:5173',
+  /** How long the simulated provider takes to create a payment, like a real network call. */
+  paymentProviderLatencyMs: Number(process.env.PAYMENT_PROVIDER_LATENCY_MS ?? 200),
   /** Probability (0..1) that the simulated provider fails a refund call, to exercise retries. */
   refundFailureRate: Number(process.env.REFUND_FAILURE_RATE ?? 0.3),
 };

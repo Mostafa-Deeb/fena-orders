@@ -7,10 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import { pool } from '../src/db/pool.js';
 import { deliverConfirmation } from '../src/modules/notifications/notifications.service.js';
-import { expireOverdueOrders } from '../src/modules/orders/orders.service.js';
+import { expireOrder, expireOverdueOrders } from '../src/modules/orders/orders.service.js';
 import { simulatedRefundCount, type PaymentWebhookEvent } from '../src/modules/payments/payment.provider.js';
 import {
-  processRefund, REFUND_RETRY_LIMIT, requeueStuckRefunds, timeOutUnapprovedPayments,
+  enqueueRefund, processRefund, REFUND_RETRY_LIMIT, requeueStuckRefunds, timeOutUnapprovedPayments,
 } from '../src/modules/payments/payments.service.js';
 import { signWebhook } from '../src/modules/payments/webhook-signature.js';
 import { app, makeOverdue, oliviaOrder, stockOf, useTestDatabase } from './helpers.js';
@@ -18,10 +18,15 @@ import { app, makeOverdue, oliviaOrder, stockOf, useTestDatabase } from './helpe
 useTestDatabase();
 
 // The simulated providers fail randomly by default; tests turn that on only where they need it.
-const defaults = { emailFailureRate: config.emailFailureRate, refundFailureRate: config.refundFailureRate };
+const defaults = {
+  emailFailureRate: config.emailFailureRate,
+  refundFailureRate: config.refundFailureRate,
+  paymentProviderLatencyMs: config.paymentProviderLatencyMs,
+};
 beforeEach(() => {
   config.emailFailureRate = 0;
   config.refundFailureRate = 0;
+  config.paymentProviderLatencyMs = 0;
 });
 afterEach(() => {
   Object.assign(config, defaults);
@@ -132,6 +137,60 @@ describe('starting a payment', () => {
   });
 });
 
+// --- Pay vs expiry at the deadline ---------------------------------------------------------
+
+describe('Pay and expiry racing at the deadline', () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const abandonedCount = () => count(`SELECT abandoned_orders_count AS n FROM customers WHERE id = 'cus_001'`);
+  const attemptsOf = (id: string) => count(`SELECT count(*) AS n FROM payment_attempts WHERE order_id = $1`, [id]);
+  const setDeadlineIn = (id: string, ms: number) =>
+    pool.query(`UPDATE orders SET expires_at = now() + make_interval(secs => $2) WHERE id = $1`, [id, ms / 1000]);
+
+  it('Pay reaches the order first (just before the deadline): Pay wins, expiry changes nothing', async () => {
+    const id = await createOrder();
+    const abandonedBefore = await abandonedCount();
+    await setDeadlineIn(id, 500);
+
+    // Hold the order's row lock so both sides queue on it, then let go.
+    const blocker = await pool.connect();
+    await blocker.query('BEGIN');
+    await blocker.query(`SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, [id]);
+    const payRes = pay(id).then((r) => r); // before the deadline: passes its check, then waits on the lock
+    await sleep(800); // the deadline passes while Pay waits
+    const expired = expireOrder(id); // the expiry job fires just after the deadline, and waits too
+    await sleep(100);
+    await blocker.query('COMMIT');
+    blocker.release();
+
+    const [res, didExpire] = await Promise.all([payRes, expired]);
+    expect(res.status).toBe(201);
+    expect(didExpire).toBe(false);
+    expect((await getOrder(id)).paymentStatus).toBe('processing');
+    expect(await attemptsOf(id)).toBe(1);
+    expect(await stockOf('prd_001')).toBe(3); // still reserved for the paying customer
+    expect(await abandonedCount()).toBe(abandonedBefore);
+  });
+
+  it('expiry commits while Pay waits on the provider: expiry wins, Pay gets 409 and saves no payment', async () => {
+    const id = await createOrder();
+    const abandonedBefore = await abandonedCount();
+    await setDeadlineIn(id, 300);
+    config.paymentProviderLatencyMs = 1200; // a slow provider call
+
+    const payRes = pay(id).then((r) => r); // passes its check before the deadline, then calls the provider
+    await sleep(600); // the deadline passes during the provider call
+    expect(await expireOrder(id)).toBe(true); // the expiry job fires and commits
+
+    const res = await payRes; // Pay's update now finds the order expired
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('order_expired');
+    expect((await getOrder(id)).paymentStatus).toBe('expired');
+    expect(await attemptsOf(id)).toBe(0);
+    expect(await stockOf('prd_001')).toBe(4); // released once
+    expect(await abandonedCount()).toBe(abandonedBefore + 1);
+  });
+});
+
 // --- webhook --------------------------------------------------------------------------------
 
 describe('payment webhook', () => {
@@ -179,16 +238,27 @@ describe('payment webhook', () => {
 // --- approval window and late payments ------------------------------------------------------
 
 describe('approval window and late payments', () => {
-  it('an order being paid is never expired; once the window passes, the same sweep expires it', async () => {
+  it('an order being paid is never expired; if the payment then times out past the deadline, it expires at once', async () => {
     const id = await createOrder();
     await pay(id);
     await makeOverdue(id); // the 10 minutes passed while the customer was at the bank
     expect(await expireOverdueOrders()).toBe(0); // still processing: not touched
 
     await passApprovalWindow(id); // ...and 15 minutes passed without an answer
-    expect(await timeOutUnapprovedPayments()).toBe(1); // the sweep's first step
-    expect(await expireOverdueOrders()).toBe(1); // its second step
-    expect((await getOrder(id)).paymentStatus).toBe('expired');
+    expect(await timeOutUnapprovedPayments()).toBe(1);
+    expect((await getOrder(id)).paymentStatus).toBe('expired'); // in the same step, no separate expiry needed
+    expect(await stockOf('prd_001')).toBe(4);
+  });
+
+  it('a payment that fails after the deadline expires the order at once, not back to pending', async () => {
+    const before = await count(`SELECT abandoned_orders_count AS n FROM customers WHERE id = 'cus_001'`);
+    const id = await createOrder();
+    await pay(id);
+    await makeOverdue(id); // the 10 minutes passed while the customer was at the bank
+    await sendWebhook(failed(await latestPaymentId(id)));
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'expired', status: 'cancelled' });
+    expect(await stockOf('prd_001')).toBe(4); // released now, not at the next sweep
+    expect(await count(`SELECT abandoned_orders_count AS n FROM customers WHERE id = 'cus_001'`)).toBe(before + 1);
   });
 
   it('late success while the order is still pending: accepted as paid', async () => {
@@ -363,6 +433,16 @@ describe('refunds', () => {
     await processRefund(refundId); // the last attempt fails: gives up instead of throwing
     expect((await refundsOf(id))[0].status).toBe('failed');
     expect((await getOrder(id)).paymentStatus).toBe('refund_pending'); // the customer is still owed the money
+  });
+
+  it('enqueuing the same refund twice creates one job', async () => {
+    const id = await paidOrder();
+    await refund(id); // enqueues the job once
+    const [{ id: refundId }] = await refundsOf(id);
+    await enqueueRefund(refundId); // e.g. the sweeper and a retry both try to queue it
+    await enqueueRefund(refundId);
+    expect(await count(`SELECT count(*) AS n FROM pgboss.job WHERE name = 'process-refund' AND data->>'refundId' = $1`,
+      [refundId])).toBe(1);
   });
 
   it('the sweeper re-enqueues a pending refund whose job went missing', async () => {

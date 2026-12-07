@@ -215,22 +215,25 @@ export async function restockOrderItems(db: Queryable, orderId: string): Promise
  * so they happen exactly once, together with the expiry or not at all.
  */
 export async function expireOrder(orderId: string): Promise<boolean> {
-  return withTransaction(async (db) => {
-    const { rows } = await db.query<{ customer_id: string }>(
-      `UPDATE orders SET payment_status = 'expired', status = 'cancelled', updated_at = now()
-        WHERE id = $1 AND payment_status = 'pending' AND expires_at <= now()
-        RETURNING customer_id`,
-      [orderId],
-    );
-    const expired = rows[0];
-    if (!expired) return false; // paid, processing, already expired, or not due yet
-    await restockOrderItems(db, orderId);
-    await db.query(
-      `UPDATE customers SET abandoned_orders_count = abandoned_orders_count + 1 WHERE id = $1`,
-      [expired.customer_id],
-    );
-    return true;
-  });
+  return withTransaction((db) => expireOrderInTransaction(db, orderId));
+}
+
+/** expireOrder's work inside a transaction the caller already opened (also used by payments). */
+export async function expireOrderInTransaction(db: Queryable, orderId: string): Promise<boolean> {
+  const { rows } = await db.query<{ customer_id: string }>(
+    `UPDATE orders SET payment_status = 'expired', status = 'cancelled', updated_at = now()
+      WHERE id = $1 AND payment_status = 'pending' AND expires_at <= now()
+      RETURNING customer_id`,
+    [orderId],
+  );
+  const expired = rows[0];
+  if (!expired) return false; // paid, processing, already expired, or not due yet
+  await restockOrderItems(db, orderId);
+  await db.query(
+    `UPDATE customers SET abandoned_orders_count = abandoned_orders_count + 1 WHERE id = $1`,
+    [expired.customer_id],
+  );
+  return true;
 }
 
 /** Worker (cron safety net): expire everything overdue, in case a delayed job was lost. */

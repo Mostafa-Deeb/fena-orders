@@ -134,8 +134,8 @@ shows "Processing" and polls the order until the status changes.
 
 **Expiry.** Only `pending` orders expire, never `processing` ones, so we don't cancel an order the customer
 is paying for. A payment that isn't approved within 15 minutes times out and the order goes back to
-`pending`. The expiry job and the payment use opposite conditions on the same row, so a race has exactly
-one winner. The sweeper catches lost jobs, so expiry never depends on the browser.
+`pending`, or expires at once if its 10 minutes have already passed. The expiry job and the payment use
+opposite conditions on the same row, so a race has exactly one winner. The sweeper catches lost jobs, so expiry never depends on the browser.
 
 **Confirmation email.** Written to the outbox in the same transaction as the payment, sent later by a
 worker with retries. It can't delay or undo the payment, and it can't be lost.

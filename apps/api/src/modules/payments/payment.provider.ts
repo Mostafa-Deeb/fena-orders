@@ -18,6 +18,7 @@ export interface PaymentWebhookEvent {
 }
 
 export async function createPayment(orderId: string, _amountMinor: number) {
+  await new Promise((r) => setTimeout(r, config.paymentProviderLatencyMs)); // network call to the provider
   const providerPaymentId = `sim_pay_${randomUUID()}`;
   const redirectUrl = `${config.webUrl}/bank/${providerPaymentId}?orderId=${orderId}`;
   return { providerPaymentId, redirectUrl };

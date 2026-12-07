@@ -8,6 +8,16 @@ import PgBoss from 'pg-boss';
 import { config } from '../config.js';
 import { Jobs } from './jobs.js';
 
+/**
+ * Queue policies. On pg-boss's default 'standard' policy, singletonKey prevents nothing. 'stately' enforces it:
+ * per key, at most one job waiting, one waiting to retry and one running. So the same email or refund is
+ * never queued twice, and never runs twice at the same moment.
+ */
+const QUEUE_POLICIES: Record<string, 'standard' | 'stately'> = {
+  [Jobs.SendOrderConfirmation]: 'stately',
+  [Jobs.ProcessRefund]: 'stately',
+};
+
 let boss: PgBoss | null = null;
 
 export async function getBoss(): Promise<PgBoss> {
@@ -15,7 +25,11 @@ export async function getBoss(): Promise<PgBoss> {
   const b = new PgBoss({ connectionString: config.databaseUrl, schema: 'pgboss' });
   b.on('error', (err) => console.error('[pg-boss]', err));
   await b.start();
-  for (const name of Object.values(Jobs)) await b.createQueue(name);
+  for (const name of Object.values(Jobs)) {
+    const policy = QUEUE_POLICIES[name] ?? 'standard';
+    await b.createQueue(name, { name, policy });
+    await b.updateQueue(name, { name, policy }); // createQueue leaves an existing queue's policy unchanged
+  }
   boss = b;
   return b;
 }
