@@ -19,6 +19,104 @@ Source: [architecture.mmd](architecture.mmd) (Mermaid). The numbers on the arrow
 | Payment provider + bank | Payment approval and the result webhook. Refunds |
 | Email provider | Delivers confirmation emails |
 
+## Data model
+
+Full schema: [001_init.sql](../apps/api/src/db/migrations/001_init.sql). Only the key columns are shown.
+`customers`, `discount_coupons` and `products` are the provided data. The rest belongs to the Orders module.
+
+```mermaid
+erDiagram
+  customers ||--o{ discount_coupons : owns
+  customers ||--o{ orders : places
+  orders ||--|{ order_items : contains
+  products ||--o{ order_items : "sold as"
+  orders ||--o{ payment_attempts : "paid through"
+  orders ||--o| refunds : "refunded by"
+  orders ||--o| email_notifications : "confirmed by"
+
+  customers {
+    text id PK
+    text email UK "case-insensitive"
+    text delivery_country "GB or IE, sets VAT"
+    text order_currency "GBP or EUR"
+    int completed_orders_count
+    int abandoned_orders_count
+  }
+  discount_coupons {
+    text customer_id PK,FK
+    text code PK
+    bool expired
+    numeric discount_percentage
+    text category "null = all products"
+  }
+  products {
+    text id PK
+    int in_stock
+    bool allow_selling_when_out_of_stock
+    int price_gbp_minor "null = not sold in GBP"
+    int price_eur_minor "null = not sold in EUR"
+  }
+  orders {
+    uuid id PK
+    text customer_id FK
+    text currency
+    bigint subtotal_minor
+    bigint discount_minor
+    int vat_rate_bps
+    bigint vat_minor
+    bigint total_minor
+    text payment_status
+    text idempotency_key UK
+    timestamptz expires_at
+  }
+  order_items {
+    uuid order_id PK,FK
+    text product_id PK,FK
+    text product_name "snapshot"
+    int quantity
+    int unit_price_minor "snapshot"
+    bigint discount_minor
+  }
+  payment_attempts {
+    uuid id PK
+    uuid order_id FK
+    text provider_payment_id UK
+    text status
+    timestamptz approval_expires_at
+  }
+  webhook_events {
+    text provider_event_id PK "duplicates ignored"
+  }
+  refunds {
+    uuid id PK
+    uuid order_id FK,UK "one per order"
+    text status
+    int attempts
+  }
+  email_notifications {
+    uuid id PK
+    uuid order_id FK
+    text status "outbox"
+    int attempts
+  }
+```
+
+Money is stored as integers in minor units (pennies/cents), VAT as basis points (2000 = 20%). Orders copy the
+names, prices and coupon they were created with, so later catalogue changes don't alter them.
+
+**Payment status:**
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending: order created
+  pending --> processing: start payment
+  processing --> paid: webhook succeeded
+  processing --> pending: failed or timed out
+  pending --> expired: 10 min passed
+  paid --> refund_pending: refund requested
+  refund_pending --> refunded: provider refund succeeded
+```
+
 ## Key flows
 
 **Create order.** The API prices the order and saves it with `expires_at = now + 10 min` in one transaction,

@@ -42,12 +42,13 @@ CREATE TABLE orders (
   coupon_code                 TEXT NULL,
   coupon_discount_percentage  NUMERIC(5,2) NULL,
   coupon_category             TEXT NULL,
-  -- Money, all integer minor units.
-  subtotal_minor              INTEGER NOT NULL,   -- before discount, excl. VAT
-  discount_minor              INTEGER NOT NULL,
+  -- Money, all integer minor units. BIGINT: 50 lines x 1000 units x an INTEGER price can pass the INTEGER max.
+  -- Still exact in JS: the largest possible total (~1e14) is far below Number.MAX_SAFE_INTEGER (~9e15).
+  subtotal_minor              BIGINT  NOT NULL,   -- before discount, excl. VAT
+  discount_minor              BIGINT  NOT NULL,
   vat_rate_bps                INTEGER NOT NULL,   -- basis points: 2000 = 20%
-  vat_minor                   INTEGER NOT NULL,
-  total_minor                 INTEGER NOT NULL,   -- amount payable
+  vat_minor                   BIGINT  NOT NULL,
+  total_minor                 BIGINT  NOT NULL,   -- amount payable
   -- Order status (business view) and payment status (money view). State machine:
   --   pending --start payment--> processing --webhook succeeded--> paid --refund--> refund_pending --> refunded
   --   processing --webhook failed / approval window passed--> pending (customer may retry)
@@ -75,8 +76,8 @@ CREATE TABLE order_items (
   product_category  TEXT NULL,            -- snapshot
   quantity          INTEGER NOT NULL CHECK (quantity > 0),
   unit_price_minor  INTEGER NOT NULL,     -- excl. VAT, in order currency
-  discount_minor    INTEGER NOT NULL DEFAULT 0,
-  line_total_minor  INTEGER NOT NULL,     -- unit * qty - discount, excl. VAT
+  discount_minor    BIGINT  NOT NULL DEFAULT 0,
+  line_total_minor  BIGINT  NOT NULL,     -- unit * qty - discount, excl. VAT
   PRIMARY KEY (order_id, product_id)
 );
 
@@ -88,7 +89,7 @@ CREATE TABLE payment_attempts (
   status               TEXT NOT NULL DEFAULT 'processing'
                        CHECK (status IN ('processing', 'succeeded', 'failed', 'timed_out')),
   failure_reason       TEXT NULL,
-  amount_minor         INTEGER NOT NULL,
+  amount_minor         BIGINT  NOT NULL,
   approval_expires_at  TIMESTAMPTZ NOT NULL,         -- customer must approve at the bank before this
   created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -111,7 +112,7 @@ CREATE TABLE webhook_events (
 CREATE TABLE refunds (
   id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id            UUID NOT NULL UNIQUE REFERENCES orders(id),
-  amount_minor        INTEGER NOT NULL,
+  amount_minor        BIGINT  NOT NULL,
   status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'succeeded', 'failed')),
   provider_refund_id  TEXT NULL,
   attempts            INTEGER NOT NULL DEFAULT 0,

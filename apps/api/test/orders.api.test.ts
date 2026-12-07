@@ -32,6 +32,31 @@ describe('API smoke', () => {
   });
 });
 
+describe('db types', () => {
+  // node-postgres returns NUMERIC and BIGINT as strings by default ("20.00"). pool.ts registers
+  // parsers so they come back as numbers; this fails if that setup is ever removed.
+  it('returns NUMERIC coupon percentages as numbers, not strings', async () => {
+    const { rows } = await pool.query<{ discount_percentage: unknown }>(
+      `SELECT discount_percentage FROM discount_coupons WHERE code = 'SOFA20'`,
+    );
+    expect(rows[0]?.discount_percentage).toBe(20);
+  });
+
+  it('returns fractional NUMERIC and BIGINT (count) as numbers', async () => {
+    const { rows } = await pool.query<{ pct: unknown; n: unknown }>(
+      `SELECT 12.5::numeric(5,2) AS pct, count(*) AS n FROM products`,
+    );
+    expect(rows[0]?.pct).toBe(12.5);
+    expect(typeof rows[0]?.n).toBe('number');
+  });
+
+  it('returns a BIGINT above the INTEGER max as an exact number (money columns are BIGINT)', async () => {
+    // ~1.3e14 is the largest possible order total: 50 lines x 1000 units x max INTEGER price, plus 23% VAT.
+    const { rows } = await pool.query<{ big: unknown }>(`SELECT 132090000000000::bigint AS big`);
+    expect(rows[0]?.big).toBe(132_090_000_000_000);
+  });
+});
+
 describe('orders', () => {
   it.todo('POST /api/orders -> 4xx when the email does not belong to a customer');
   it.todo('POST /api/orders -> 201 with totals; expires_at = created_at + 10 min');
