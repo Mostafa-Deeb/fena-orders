@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { MAX_ORDER_LINES, MAX_QUANTITY_PER_PRODUCT } from '../../domain/pricing.js';
 
 export const createOrderSchema = z.object({
-  email: z.email(),
+  email: z.string().trim().pipe(z.email()), // trims spaces from a pasted email before validating
   items: z
     .array(
       z.object({

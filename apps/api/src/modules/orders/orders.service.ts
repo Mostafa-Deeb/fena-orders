@@ -3,30 +3,109 @@
  * (`... WHERE id = $1 AND payment_status = 'pending'`) so concurrent requests, the expiry job
  * and multiple API instances can never both "win" -- the DB is the source of truth.
  */
-import { pool } from '../../db/pool.js';
-import { notFound, notImplemented } from '../../domain/errors.js';
+import { config } from '../../config.js';
+import { isUniqueViolation, pool, withTransaction, type Queryable } from '../../db/pool.js';
+import { DomainError, notFound } from '../../domain/errors.js';
+import { quoteOrder } from '../../domain/pricing.js';
+import type { Customer, OrderQuote } from '../../domain/types.js';
 import { getBoss } from '../../queue/boss.js';
 import { Jobs, type ExpireOrderPayload } from '../../queue/jobs.js';
+import { findCustomerByEmail } from '../customers/customers.repository.js';
+import { findProducts } from '../products/products.repository.js';
 import type { CreateOrderBody } from './orders.schemas.js';
 
-/** Price preview without creating anything (for the review screen). */
-export async function quote(_body: CreateOrderBody) {
-  // TODO: load customer by email (lower()), products, coupons -> domain/pricing.quoteOrder()
-  throw notImplemented('quote');
+async function requireCustomer(email: string): Promise<Customer> {
+  const customer = await findCustomerByEmail(pool, email);
+  if (!customer) throw new DomainError('customer_not_found', 'No customer exists with this email address');
+  return customer;
+}
+
+/** Price preview for the review screen. Creates and locks nothing. */
+export async function quote(body: CreateOrderBody): Promise<OrderQuote> {
+  const customer = await requireCustomer(body.email);
+  const products = await findProducts(pool, body.items.map((i) => i.productId));
+  return quoteOrder({ customer, products, lines: body.items, couponCode: body.couponCode });
 }
 
 /**
- * TODO:
- *  1. Find customer by email (case-insensitive) -> 404/422 if missing (spec 7.1).
- *  2. In ONE transaction:
- *     - lock product rows (SELECT ... FOR UPDATE) to avoid overselling under concurrency
- *     - quoteOrder() for the breakdown
- *     - decide: reserve stock now (decrement) and release on expiry/refund?  (document it)
- *     - INSERT orders (expires_at = now() + ttl) + order_items snapshots
- *  3. After commit: schedule the expiry job (startAfter = ttl). If that fails the sweeper covers it.
+ * Creates an order, reserving its stock, and schedules its expiry.
+ * `created` is false when the Idempotency-Key was already used: the original order is returned instead
+ * of creating a second one (e.g. the customer double-clicked, or the browser retried after a timeout).
  */
-export async function createOrder(_body: CreateOrderBody, _idempotencyKey?: string) {
-  throw notImplemented('createOrder');
+export async function createOrder(
+  body: CreateOrderBody,
+  idempotencyKey?: string,
+): Promise<{ order: OrderDto; created: boolean }> {
+  if (idempotencyKey) {
+    const existing = await findByIdempotencyKey(idempotencyKey, body.email);
+    if (existing) return { order: existing, created: false };
+  }
+  const customer = await requireCustomer(body.email);
+
+  let orderId: string;
+  try {
+    orderId = await withTransaction(async (db) => {
+      // Lock the product rows: a second order for the same products waits here until we commit,
+      // then sees the reduced stock. This is what stops two customers buying the last item.
+      const products = await findProducts(db, body.items.map((i) => i.productId), { forUpdate: true });
+      const q = quoteOrder({ customer, products, lines: body.items, couponCode: body.couponCode });
+
+      const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO orders (customer_id, customer_email, delivery_country, currency,
+                             coupon_code, coupon_discount_percentage, coupon_category,
+                             subtotal_minor, discount_minor, vat_rate_bps, vat_minor, total_minor,
+                             idempotency_key, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now() + make_interval(secs => $14))
+         RETURNING id`,
+        [customer.id, customer.email, q.deliveryCountry, q.currency,
+         q.coupon?.code ?? null, q.coupon?.discountPercentage ?? null, q.coupon?.category ?? null,
+         q.subtotalMinor, q.discountMinor, q.vatRateBps, q.vatMinor, q.totalMinor,
+         idempotencyKey ?? null, config.orderPaymentTtlSeconds],
+      );
+      const id = rows[0]!.id;
+
+      for (const line of q.lines) {
+        await db.query(
+          `INSERT INTO order_items (order_id, product_id, product_name, product_category,
+                                   quantity, unit_price_minor, discount_minor, line_total_minor)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [id, line.productId, line.productName, line.productCategory,
+           line.quantity, line.unitPriceMinor, line.discountMinor, line.lineTotalMinor],
+        );
+        // Reserve stock. Back-order products may go below zero: that shows how many are owed.
+        await db.query(`UPDATE products SET in_stock = in_stock - $2 WHERE id = $1`, [line.productId, line.quantity]);
+      }
+      return id;
+    });
+  } catch (err) {
+    // Two requests with the same key raced past the check above: the database let only one insert win.
+    if (idempotencyKey && isUniqueViolation(err, 'orders_idempotency_key_key')) {
+      const existing = await findByIdempotencyKey(idempotencyKey, body.email);
+      if (existing) return { order: existing, created: false };
+    }
+    throw err;
+  }
+
+  // After commit, never inside the transaction. If this fails the order is still valid:
+  // the sweeper expires overdue orders every minute, so expiry never depends on this job.
+  await scheduleExpiry(orderId, config.orderPaymentTtlSeconds).catch((err) =>
+    console.error(`[orders] could not schedule expiry for ${orderId}; the sweeper will handle it`, err),
+  );
+  return { order: await getOrder(orderId), created: true };
+}
+
+/** The order created with this key, or undefined. The same key from a different customer is rejected. */
+async function findByIdempotencyKey(key: string, email: string): Promise<OrderDto | undefined> {
+  const { rows } = await pool.query<{ id: string; customer_email: string }>(
+    `SELECT id, customer_email FROM orders WHERE idempotency_key = $1`,
+    [key],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  if (row.customer_email.toLowerCase() !== email.trim().toLowerCase()) {
+    throw new DomainError('idempotency_key_reused', 'This Idempotency-Key was already used for another order', 409);
+  }
+  return getOrder(row.id);
 }
 
 export async function scheduleExpiry(orderId: string, ttlSeconds: number) {
@@ -47,41 +126,120 @@ export async function listOrders() {
   return rows;
 }
 
-export async function getOrder(id: string) {
-  const { rows } = await pool.query(`SELECT * FROM orders WHERE id = $1`, [id]);
-  if (!rows[0]) throw notFound('Order');
-  const items = await pool.query(`SELECT * FROM order_items WHERE order_id = $1`, [id]);
-  const attempts = await pool.query(
-    `SELECT status, failure_reason, created_at FROM payment_attempts WHERE order_id = $1 ORDER BY created_at`,
+export type OrderAction = 'pay' | 'refund';
+
+export interface OrderDto {
+  id: string;
+  customerEmail: string;
+  deliveryCountry: string;
+  currency: string;
+  coupon: { code: string; discountPercentage: number; category: string | null } | null;
+  subtotalMinor: number;
+  discountMinor: number;
+  vatRateBps: number;
+  vatMinor: number;
+  totalMinor: number;
+  status: string;
+  paymentStatus: string;
+  expiresAt: Date;
+  paidAt: Date | null;
+  refundedAt: Date | null;
+  createdAt: Date;
+  items: {
+    productId: string; productName: string; productCategory: string | null;
+    quantity: number; unitPriceMinor: number; discountMinor: number; lineTotalMinor: number;
+  }[];
+  paymentAttempts: { status: string; failureReason: string | null; createdAt: Date }[];
+  /** What the customer can do now, so the UI doesn't repeat the state rules. */
+  availableActions: OrderAction[];
+}
+
+export async function getOrder(id: string, db: Queryable = pool): Promise<OrderDto> {
+  const { rows } = await db.query(
+    `SELECT id, customer_email AS "customerEmail", delivery_country AS "deliveryCountry", currency,
+            CASE WHEN coupon_code IS NULL THEN NULL ELSE json_build_object(
+              'code', coupon_code, 'discountPercentage', coupon_discount_percentage, 'category', coupon_category)
+            END AS coupon,
+            subtotal_minor AS "subtotalMinor", discount_minor AS "discountMinor", vat_rate_bps AS "vatRateBps",
+            vat_minor AS "vatMinor", total_minor AS "totalMinor", status, payment_status AS "paymentStatus",
+            expires_at AS "expiresAt", paid_at AS "paidAt", refunded_at AS "refundedAt", created_at AS "createdAt",
+            (payment_status = 'pending' AND expires_at > now()) AS "canPay"
+       FROM orders WHERE id = $1`,
     [id],
   );
-  // TODO: map to camelCase DTO + compute `availableActions` for the UI:
-  //   pending -> 'pay' ; processing -> none (waiting for the bank) ; paid -> 'refund'
-  return { ...rows[0], items: items.rows, paymentAttempts: attempts.rows };
+  const order = rows[0];
+  if (!order) throw notFound('Order');
+
+  const items = await db.query(
+    `SELECT product_id AS "productId", product_name AS "productName", product_category AS "productCategory",
+            quantity, unit_price_minor AS "unitPriceMinor", discount_minor AS "discountMinor",
+            line_total_minor AS "lineTotalMinor"
+       FROM order_items WHERE order_id = $1 ORDER BY product_name`,
+    [id],
+  );
+  const attempts = await db.query(
+    `SELECT status, failure_reason AS "failureReason", created_at AS "createdAt"
+       FROM payment_attempts WHERE order_id = $1 ORDER BY created_at`,
+    [id],
+  );
+
+  const { canPay, ...dto } = order;
+  const availableActions: OrderAction[] = [];
+  if (canPay) availableActions.push('pay'); // pending and still inside its 10 minutes
+  if (dto.paymentStatus === 'paid') availableActions.push('refund');
+  // processing / refund_pending: nothing to do, the UI polls until the result arrives.
+  return { ...dto, items: items.rows, paymentAttempts: attempts.rows, availableActions };
 }
 
 // Payments and refunds live in modules/payments/payments.service.ts.
 
-/**
- * Worker: expire one order if it is still unpaid. Idempotent.
- * Only 'pending' orders expire: an order whose payment is 'processing' is waiting for the bank,
- * and is handled by the payment approval window instead (see payments.service.ts).
- */
-export async function expireOrder(orderId: string): Promise<boolean> {
-  const { rowCount } = await pool.query(
-    `UPDATE orders SET payment_status = 'expired', status = 'cancelled', updated_at = now()
-      WHERE id = $1 AND payment_status = 'pending' AND expires_at <= now()`,
+/** Puts an order's items back into stock. Locks the product rows in id order first (see findProducts). */
+export async function restockOrderItems(db: Queryable, orderId: string): Promise<void> {
+  await db.query(
+    `SELECT p.id FROM products p JOIN order_items oi ON oi.product_id = p.id
+      WHERE oi.order_id = $1 ORDER BY p.id FOR UPDATE OF p`,
     [orderId],
   );
-  // TODO (same transaction): abandoned_orders_count++, release reserved stock if you reserve it.
-  return rowCount === 1;
+  await db.query(
+    `UPDATE products p SET in_stock = p.in_stock + oi.quantity
+       FROM order_items oi WHERE oi.order_id = $1 AND p.id = oi.product_id`,
+    [orderId],
+  );
+}
+
+/**
+ * Worker: expire one order if it is still unpaid. Idempotent: running it twice changes nothing the second time.
+ * Only 'pending' orders expire: an order whose payment is 'processing' is waiting for the bank,
+ * and is handled by the payment approval window instead (see payments.service.ts).
+ * In the same transaction as the status change: stock is released and the abandoned count goes up by one,
+ * so they happen exactly once, together with the expiry or not at all.
+ */
+export async function expireOrder(orderId: string): Promise<boolean> {
+  return withTransaction(async (db) => {
+    const { rows } = await db.query<{ customer_id: string }>(
+      `UPDATE orders SET payment_status = 'expired', status = 'cancelled', updated_at = now()
+        WHERE id = $1 AND payment_status = 'pending' AND expires_at <= now()
+        RETURNING customer_id`,
+      [orderId],
+    );
+    const expired = rows[0];
+    if (!expired) return false; // paid, processing, already expired, or not due yet
+    await restockOrderItems(db, orderId);
+    await db.query(
+      `UPDATE customers SET abandoned_orders_count = abandoned_orders_count + 1 WHERE id = $1`,
+      [expired.customer_id],
+    );
+    return true;
+  });
 }
 
 /** Worker (cron safety net): expire everything overdue, in case a delayed job was lost. */
 export async function expireOverdueOrders(): Promise<number> {
-  const { rowCount } = await pool.query(
-    `UPDATE orders SET payment_status = 'expired', status = 'cancelled', updated_at = now()
-      WHERE payment_status = 'pending' AND expires_at <= now()`,
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT id FROM orders WHERE payment_status = 'pending' AND expires_at <= now() ORDER BY expires_at LIMIT 500`,
   );
-  return rowCount ?? 0;
+  let count = 0;
+  // One transaction per order, reusing expireOrder: its conditional UPDATE makes a race with the job harmless.
+  for (const { id } of rows) if (await expireOrder(id)) count++;
+  return count;
 }

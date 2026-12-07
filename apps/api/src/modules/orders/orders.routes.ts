@@ -11,7 +11,9 @@ ordersRouter.post('/quote', async (req, res) => {
 
 ordersRouter.post('/', async (req, res) => {
   const body = createOrderSchema.parse(req.body);
-  res.status(201).json(await orders.createOrder(body, req.header('Idempotency-Key') ?? undefined));
+  const { order, created } = await orders.createOrder(body, req.header('Idempotency-Key') || undefined);
+  // 201 for a new order, 200 when the same Idempotency-Key returns the order created earlier.
+  res.status(created ? 201 : 200).json(order);
 });
 
 ordersRouter.get('/', async (_req, res) => {
