@@ -22,5 +22,22 @@
     "deliveryCountry": "IE", "orderCurrency": "GBP",
     "completedOrdersCount": 1, "abandonedOrdersCount": 2,
     "discountCoupons": []
+  },
+  {
+    "id": "cus_004", "name": "James Carter", "email": "james@example.co.uk",
+    "deliveryCountry": "GB", "orderCurrency": "EUR",
+    "completedOrdersCount": 0, "abandonedOrdersCount": 0,
+    "discountCoupons": [
+      { "code": "SAVE12", "expired": false, "discountPercentage": 12.5, "category": null }
+    ]
+  },
+  {
+    "id": "cus_005", "name": "Niamh Byrne", "email": "niamh@example.ie",
+    "deliveryCountry": "IE", "orderCurrency": "EUR",
+    "completedOrdersCount": 12, "abandonedOrdersCount": 0,
+    "discountCoupons": [
+      { "code": "LOYAL25", "expired": false, "discountPercentage": 25, "category": "furniture" },
+      { "code": "GADGET10", "expired": true, "discountPercentage": 10, "category": "electronics" }
+    ]
   }
 ]

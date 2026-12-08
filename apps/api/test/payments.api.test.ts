@@ -102,6 +102,16 @@ describe('starting a payment', () => {
     expect(await count(`SELECT count(*) AS n FROM payment_attempts WHERE order_id = $1`, [id])).toBe(1);
   });
 
+  it('tells the customer until when they can approve at the bank (the approval window from the click)', async () => {
+    const id = await createOrder();
+    const before = Date.now();
+    await pay(id);
+    const [attempt] = (await getOrder(id)).paymentAttempts;
+    const windowMs = new Date(attempt.approvalExpiresAt).getTime() - new Date(attempt.createdAt).getTime();
+    expect(windowMs).toBe(config.paymentApprovalWindowSeconds * 1000);
+    expect(new Date(attempt.createdAt).getTime()).toBeGreaterThanOrEqual(before - 1000);
+  });
+
   it('a second Pay returns the same bank link and creates nothing', async () => {
     const id = await createOrder();
     const first = await pay(id);

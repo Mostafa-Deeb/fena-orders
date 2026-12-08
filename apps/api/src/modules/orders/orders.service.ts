@@ -198,7 +198,8 @@ export interface OrderDto {
     productId: string; productName: string; productCategory: string | null;
     quantity: number; unitPriceMinor: number; discountMinor: number; lineTotalMinor: number;
   }[];
-  paymentAttempts: { status: string; failureReason: string | null; createdAt: Date }[];
+  /** approvalExpiresAt: until when the customer can approve this attempt at their bank. */
+  paymentAttempts: { status: string; failureReason: string | null; createdAt: Date; approvalExpiresAt: Date }[];
   /** What the customer can do now, so the UI doesn't repeat the state rules. */
   availableActions: OrderAction[];
 }
@@ -227,7 +228,8 @@ export async function getOrder(id: string, db: Queryable = pool): Promise<OrderD
     [id],
   );
   const attempts = await db.query(
-    `SELECT status, failure_reason AS "failureReason", created_at AS "createdAt"
+    `SELECT status, failure_reason AS "failureReason", created_at AS "createdAt",
+            approval_expires_at AS "approvalExpiresAt"
        FROM payment_attempts WHERE order_id = $1 ORDER BY created_at`,
     [id],
   );
