@@ -1,6 +1,7 @@
 import express from 'express';
 import { pool } from './db/pool.js';
 import { errorHandler } from './http/error-handler.js';
+import { countriesRouter } from './modules/countries/countries.routes.js';
 import { ordersRouter } from './modules/orders/orders.routes.js';
 import { productsRouter } from './modules/products/products.routes.js';
 import { simulatedBankRouter, webhooksRouter } from './modules/payments/payments.routes.js';
@@ -22,6 +23,7 @@ export function createApp() {
     res.json({ ok: true });
   });
 
+  app.use('/api/countries', countriesRouter);
   app.use('/api/products', productsRouter);
   app.use('/api/orders', ordersRouter);
   app.use('/api/webhooks', webhooksRouter);

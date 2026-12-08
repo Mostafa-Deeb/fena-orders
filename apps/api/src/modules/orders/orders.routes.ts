@@ -16,7 +16,8 @@ ordersRouter.post('/', async (req, res) => {
   res.status(created ? 201 : 200).json(order);
 });
 
-// Newest first. Returns { items, nextCursor }; pass nextCursor back as ?cursor= for the next page (null: last page).
+// One customer's orders (?email= is required), newest first. Returns { items, nextCursor }; pass nextCursor
+// back as ?cursor= for the next page (null: last page).
 ordersRouter.get('/', async (req, res) => {
   res.json(await orders.listOrders(listOrdersQuerySchema.parse(req.query)));
 });

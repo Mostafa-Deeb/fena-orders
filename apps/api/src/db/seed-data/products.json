@@ -7,11 +7,11 @@
     "priceList": { "gbpMinor": 19999, "eurMinor": 22999 } },
   { "id": "prd_003", "name": "Desk Lamp", "shortDescription": "LED, dimmable",
     "inStock": 25, "allowSellingWhenOutOfStock": false, "category": null,
-    "priceList": { "gbpMinor": 2999 } },
+    "priceList": { "gbpMinor": 2999, "eurMinor": 3499 } },
   { "id": "prd_004", "name": "4K Monitor", "shortDescription": "27 inch IPS",
     "inStock": 0, "allowSellingWhenOutOfStock": false, "category": "electronics",
     "priceList": { "gbpMinor": 32900, "eurMinor": 37900 } },
   { "id": "prd_005", "name": "Linen Armchair", "shortDescription": "Natural linen, beech legs",
     "inStock": 2, "allowSellingWhenOutOfStock": false, "category": "furniture",
-    "priceList": { "eurMinor": 34900 } }
+    "priceList": { "gbpMinor": 29900, "eurMinor": 34900 } }
 ]

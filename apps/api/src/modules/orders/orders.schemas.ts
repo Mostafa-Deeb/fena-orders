@@ -18,8 +18,10 @@ export type CreateOrderBody = z.infer<typeof createOrderSchema>;
 
 export const MAX_PAGE_SIZE = 100;
 
-/** GET /api/orders?limit=20&cursor=... (query values arrive as strings, hence coerce). */
+/** GET /api/orders?limit=20&cursor=...&email=... (query values arrive as strings, hence coerce). */
 export const listOrdersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(20),
   cursor: z.string().min(1).optional(),
+  /** Required: a customer only ever lists their own orders (case-insensitive). There is no "all orders" list. */
+  email: z.string().trim().pipe(z.email()),
 });

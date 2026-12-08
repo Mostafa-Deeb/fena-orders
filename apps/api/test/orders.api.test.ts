@@ -16,6 +16,15 @@ describe('API smoke', () => {
     expect(res.status).toBe(200);
   });
 
+  it('GET /api/countries returns the delivery countries with their VAT rates', async () => {
+    const res = await request(app).get('/api/countries');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([
+      { code: 'GB', name: 'United Kingdom', currency: 'GBP', vatRateBps: 2000 },
+      { code: 'IE', name: 'Ireland', currency: 'EUR', vatRateBps: 2300 },
+    ]);
+  });
+
   it('GET /api/products returns seeded products', async () => {
     const res = await request(app).get('/api/products');
     expect(res.status).toBe(200);
@@ -188,14 +197,19 @@ describe('order expiry', () => {
 });
 
 describe('GET /api/orders (pagination)', () => {
+  const OLIVIA = 'olivia@example.com';
+
   /** Inserts bare orders with exact creation times, so ties and sub-millisecond gaps are certain. */
-  async function insertOrdersAt(createdAts: string[]): Promise<void> {
+  async function insertOrdersAt(
+    createdAts: string[],
+    customer: { id: string; email: string } = { id: 'cus_001', email: 'olivia@example.com' },
+  ): Promise<void> {
     for (const createdAt of createdAts) {
       await pool.query(
         `INSERT INTO orders (customer_id, customer_email, delivery_country, currency, subtotal_minor, discount_minor,
                              vat_rate_bps, vat_minor, total_minor, expires_at, created_at)
-         VALUES ('cus_001', 'olivia@example.com', 'GB', 'GBP', 1000, 0, 2000, 200, 1200, now(), $1)`,
-        [createdAt],
+         VALUES ($2, $3, 'GB', 'GBP', 1000, 0, 2000, 200, 1200, now(), $1)`,
+        [createdAt, customer.id, customer.email],
       );
     }
   }
@@ -205,7 +219,7 @@ describe('GET /api/orders (pagination)', () => {
     const pages: string[][] = [];
     let cursor: string | null = null;
     do {
-      const res = await request(app).get('/api/orders').query({ limit, ...(cursor ? { cursor } : {}) });
+      const res = await request(app).get('/api/orders').query({ email: OLIVIA, limit, ...(cursor ? { cursor } : {}) });
       expect(res.status).toBe(200);
       pages.push(res.body.items.map((o: { id: string }) => o.id));
       cursor = res.body.nextCursor;
@@ -230,11 +244,11 @@ describe('GET /api/orders (pagination)', () => {
 
   it('does not repeat an order on the next page when a new order arrives in between', async () => {
     await insertOrdersAt(['2026-12-01 10:00:03+00', '2026-12-01 10:00:02+00', '2026-12-01 10:00:01+00']);
-    const first = await request(app).get('/api/orders').query({ limit: 2 });
+    const first = await request(app).get('/api/orders').query({ email: OLIVIA, limit: 2 });
 
     await request(app).post('/api/orders').send(oliviaOrder).expect(201); // newer than everything listed
 
-    const second = await request(app).get('/api/orders').query({ limit: 2, cursor: first.body.nextCursor });
+    const second = await request(app).get('/api/orders').query({ email: OLIVIA, limit: 2, cursor: first.body.nextCursor });
     const firstIds: string[] = first.body.items.map((o: { id: string }) => o.id);
     const secondIds: string[] = second.body.items.map((o: { id: string }) => o.id);
     expect(secondIds).toHaveLength(1);
@@ -244,22 +258,63 @@ describe('GET /api/orders (pagination)', () => {
 
   it('returns 20 per page by default, with no cursor on the last page', async () => {
     await insertOrdersAt(Array.from({ length: 21 }, (_, i) => `2026-12-01 10:00:${String(i).padStart(2, '0')}+00`));
-    const res = await request(app).get('/api/orders');
+    const res = await request(app).get('/api/orders').query({ email: OLIVIA });
     expect(res.body.items).toHaveLength(20);
     expect(res.body.items[0]).toMatchObject({ customerEmail: 'olivia@example.com', totalMinor: 1200, currency: 'GBP' });
-    const last = await request(app).get('/api/orders').query({ cursor: res.body.nextCursor });
+    const last = await request(app).get('/api/orders').query({ email: OLIVIA, cursor: res.body.nextCursor });
     expect(last.body.items).toHaveLength(1);
     expect(last.body.nextCursor).toBeNull();
   });
 
+  describe('filtered by email', () => {
+    const aoife = { id: 'cus_003', email: 'aoife@example.ie' };
+    const emailsIn = (res: request.Response) => [...new Set(res.body.items.map((o: { customerEmail: string }) => o.customerEmail))];
+
+    it("returns only that customer's orders, ignoring case and spaces, and requires an email", async () => {
+      await insertOrdersAt(['2026-12-01 10:00:01+00', '2026-12-01 10:00:03+00']);
+      await insertOrdersAt(['2026-12-01 10:00:02+00'], aoife);
+
+      const res = await request(app).get('/api/orders').query({ email: '  OLIVIA@Example.com ' });
+      expect(res.status).toBe(200);
+      expect(res.body.items).toHaveLength(2);
+      expect(emailsIn(res)).toEqual(['olivia@example.com']);
+
+      const noEmail = await request(app).get('/api/orders');
+      expect(noEmail.status).toBe(400); // there is no list of everyone's orders
+      expect(noEmail.body.error).toBe('validation_error');
+    });
+
+    it('pages through one customer without other customers leaking in', async () => {
+      await insertOrdersAt(['2026-12-01 10:00:01+00', '2026-12-01 10:00:03+00', '2026-12-01 10:00:05+00']);
+      await insertOrdersAt(['2026-12-01 10:00:02+00', '2026-12-01 10:00:04+00'], aoife);
+
+      const first = await request(app).get('/api/orders').query({ email: aoife.email, limit: 1 });
+      const second = await request(app).get('/api/orders').query({ email: aoife.email, limit: 1, cursor: first.body.nextCursor });
+      expect([...emailsIn(first), ...emailsIn(second)]).toEqual([aoife.email, aoife.email]);
+      expect(first.body.items[0].id).not.toBe(second.body.items[0].id);
+      expect(second.body.nextCursor).toBeNull();
+    });
+
+    it('returns an empty list for an email with no customer, and 400 for something that is not an email', async () => {
+      await insertOrdersAt(['2026-12-01 10:00:01+00']);
+      const unknown = await request(app).get('/api/orders').query({ email: 'nobody@example.com' });
+      expect(unknown.status).toBe(200);
+      expect(unknown.body).toEqual({ items: [], nextCursor: null });
+
+      const invalid = await request(app).get('/api/orders').query({ email: 'not-an-email' });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body.error).toBe('validation_error');
+    });
+  });
+
   it('rejects a page size outside 1-100 and a cursor it did not issue', async () => {
     for (const limit of [0, 101, 'abc']) {
-      const res = await request(app).get('/api/orders').query({ limit });
+      const res = await request(app).get('/api/orders').query({ email: OLIVIA, limit });
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('validation_error');
     }
     for (const cursor of ['garbage', Buffer.from('{"createdAt":"x","id":"y"}').toString('base64url')]) {
-      const res = await request(app).get('/api/orders').query({ cursor });
+      const res = await request(app).get('/api/orders').query({ email: OLIVIA, cursor });
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('invalid_cursor');
     }

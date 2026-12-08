@@ -133,18 +133,23 @@ export interface OrderSummary {
  * time, and with OFFSET each one would shift every row down, so the next page would repeat an order.
  * The cursor holds the last row's (created_at, id); the next page starts strictly after it. id breaks ties
  * between orders created in the same microsecond.
+ * Always one customer's orders, by email: there is no list of everyone's orders. Without a login (out of
+ * scope) the email is how the customer identifies themselves, as at checkout (see docs/decisions.md).
  */
-export async function listOrders(opts: { limit: number; cursor?: string }) {
+export async function listOrders(opts: { limit: number; cursor?: string; email: string }) {
   const after = opts.cursor ? decodeCursor(opts.cursor) : null;
   const { rows } = await pool.query<OrderSummary & { cursorCreatedAt: string }>(
     `SELECT id, customer_email AS "customerEmail", currency, total_minor AS "totalMinor",
             status, payment_status AS "paymentStatus", expires_at AS "expiresAt", created_at AS "createdAt",
             created_at::text AS "cursorCreatedAt"
        FROM orders
-      WHERE $1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2::uuid)
+      WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2::uuid))
+        -- By customer id (not the email column), so it uses orders_customer_idx. Unknown email: no rows.
+        AND customer_id = (SELECT id FROM customers WHERE lower(email) = lower($4))
       ORDER BY created_at DESC, id DESC
       LIMIT $3`,
-    [after?.createdAt ?? null, after?.id ?? null, opts.limit + 1], // one extra row tells us a next page exists
+    // one extra row tells us a next page exists
+    [after?.createdAt ?? null, after?.id ?? null, opts.limit + 1, opts.email]
   );
   const page = rows.slice(0, opts.limit);
   const last = page.at(-1);
