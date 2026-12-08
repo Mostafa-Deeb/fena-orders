@@ -35,7 +35,7 @@ describe('OrdersPage: a customer only sees their own orders', () => {
     vi.mocked(api.orders).mockImplementation(async ({ email }) => ({ items: [order('aaaaaaaa-1', email)], nextCursor: null }));
   });
 
-  it('lists nothing and offers no email lookup until a paid order has verified the customer', async () => {
+  it('lists nothing and offers no email lookup until an order has been placed on this device', async () => {
     renderOrders();
     expect(screen.getByRole('heading', { name: 'Your orders will appear here' })).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument(); // typing an email must not reveal orders
@@ -59,5 +59,16 @@ describe('OrdersPage: a customer only sees their own orders', () => {
     expect(screen.getByRole('heading', { name: 'Your orders will appear here' })).toBeInTheDocument();
     expect(screen.queryByText('#aaaaaaaa')).not.toBeInTheDocument();
     expect(localStorage.getItem('customerEmail')).toBeNull();
+  });
+
+  it('lists an order that expired unpaid, with its Expired status', async () => {
+    localStorage.setItem('customerEmail', JSON.stringify('sean@example.ie'));
+    vi.mocked(api.orders).mockResolvedValue({
+      items: [{ ...order('dddddddd-1', 'sean@example.ie'), status: 'cancelled', paymentStatus: 'expired' }],
+      nextCursor: null,
+    });
+    renderOrders();
+    expect(await screen.findByText('#dddddddd')).toBeInTheDocument();
+    expect(screen.getByText('expired')).toBeInTheDocument();
   });
 });

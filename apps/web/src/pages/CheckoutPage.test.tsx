@@ -6,6 +6,7 @@ import { api, ApiError, type DeliveryCountry, type Order, type Quote } from '../
 import { CartProvider } from '../state/cart';
 import { CountryProvider } from '../state/country';
 import { CustomerProvider } from '../state/customer';
+import { ProductsProvider } from '../state/products';
 import { CheckoutPage } from './CheckoutPage';
 
 vi.mock('../api', async (importOriginal) => {
@@ -29,6 +30,7 @@ function renderCheckout() {
   render(
     <MemoryRouter initialEntries={['/checkout']}>
       <CountryProvider>
+        <ProductsProvider>
         <CustomerProvider>
           <CartProvider>
             <Routes>
@@ -37,6 +39,7 @@ function renderCheckout() {
             </Routes>
           </CartProvider>
         </CustomerProvider>
+        </ProductsProvider>
       </CountryProvider>
     </MemoryRouter>,
   );
@@ -73,8 +76,8 @@ describe('Checkout: one Idempotency-Key per order request', () => {
     await user.click(screen.getByRole('button', { name: /place order/i }));
 
     expect(await screen.findByText('Order page')).toBeInTheDocument();
-    // Creating an order doesn't verify anyone: the email is only remembered once an order is paid.
-    expect(localStorage.getItem('customerEmail')).toBeNull();
+    // Remembered once the order exists, so "My orders" lists it even if it is never paid and expires.
+    expect(localStorage.getItem('customerEmail')).toBe('"olivia@example.com"');
     const [first, second] = keysSent();
     expect(first).toBeTruthy();
     expect(second).toBe(first);
@@ -91,6 +94,7 @@ describe('Checkout: one Idempotency-Key per order request', () => {
 
     const [first, second] = keysSent();
     expect(second).not.toBe(first);
+    expect(localStorage.getItem('customerEmail')).toBeNull(); // failed orders don't remember anyone
   });
 
   it('hides the review when the form changes, so the customer never places an order they did not review', async () => {

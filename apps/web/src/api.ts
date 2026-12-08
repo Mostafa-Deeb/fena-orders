@@ -102,7 +102,8 @@ export interface Order {
     discountMinor: number;
     lineTotalMinor: number;
   }[];
-  paymentAttempts: { status: string; failureReason: string | null; createdAt: string }[];
+  /** approvalExpiresAt: until when the customer can approve this attempt at their bank. */
+  paymentAttempts: { status: string; failureReason: string | null; createdAt: string; approvalExpiresAt: string }[];
   /** What the customer can do now. The UI shows buttons from this list only, never from the statuses. */
   availableActions: OrderAction[];
 }

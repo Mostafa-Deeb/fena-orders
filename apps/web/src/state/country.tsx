@@ -26,7 +26,9 @@ export function CountryProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     api.countries().then(setCountries).catch((e) => setError(errorMessage(e)));
   }, []);
-  useEffect(() => saveJson('deliveryCountry', code), [code]);
+  useEffect(() => {
+    saveJson('deliveryCountry', code);
+  }, [code]);
 
   const country = countries.find((c) => c.code === code) ?? countries[0] ?? null;
   return (

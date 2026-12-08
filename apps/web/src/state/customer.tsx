@@ -2,10 +2,10 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from '
 import { loadJson, removeKey, saveJson } from '../lib/storage';
 
 /**
- * The customer's email, remembered on this device once one of their orders has been PAID: the bank confirmed
- * the payment, which is our stand-in for verifying the customer (there is no login; real verification would
- * send a code or sign-in link to the email). Typing an email alone never shows anyone's orders.
- * A refresh or a later visit still shows "My orders" and fills in checkout. "Not you?" forgets it.
+ * The email of the latest order placed on this device, remembered so "My orders" shows that customer's orders
+ * (unpaid and expired ones included) after a refresh or a later visit, and checkout is pre-filled. A newer
+ * order with another email replaces it. There is no login (out of scope): this is a convenience, not proof of
+ * identity. "Not you?" forgets it.
  */
 interface CustomerContextValue {
   email: string | null;
@@ -21,7 +21,10 @@ export function CustomerProvider({ children }: { children: ReactNode }) {
     const saved = loadJson<unknown>(KEY, null);
     return typeof saved === 'string' && saved.includes('@') ? saved : null;
   });
-  useEffect(() => (email ? saveJson(KEY, email) : removeKey(KEY)), [email]);
+  useEffect(() => {
+    if (email) saveJson(KEY, email);
+    else removeKey(KEY);
+  }, [email]);
 
   return (
     <CustomerContext.Provider

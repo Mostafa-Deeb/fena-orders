@@ -10,9 +10,9 @@ import { useCustomer } from '../state/customer';
 
 /**
  * "My orders": only the customer's own orders, never everyone's (the API requires the email too).
- * The email is remembered on this device once one of the customer's orders has been paid (see state/customer),
- * so a refresh keeps showing them. There is no lookup by typing an email: that would show anyone's orders to
- * whoever types their address. Without a remembered email, nothing is listed.
+ * The email is remembered on this device when an order is placed (see state/customer), so a refresh keeps
+ * showing them, expired orders included. There is no lookup by typing an email: that would show anyone's
+ * orders to whoever types their address. Without a remembered email, nothing is listed.
  */
 export function OrdersPage() {
   const { email, forget } = useCustomer();
@@ -27,8 +27,8 @@ function NoCustomerYet() {
       </span>
       <h1>Your orders will appear here</h1>
       <p className="muted">
-        After you pay for an order on this device, we remember your email and show your orders here. Until then,
-        open an order from the link you were taken to after checkout.
+        Once you place an order on this device, we remember your email and show your orders here, including ones
+        that weren’t paid in time.
       </p>
       <Link to="/" className="btn btn-primary">
         Start shopping

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, type Order } from '../api';
-import { AlertIcon, BankIcon, CheckIcon, InfoIcon, LockIcon, XIcon } from '../components/icons';
+import { Countdown } from '../components/Countdown';
+import { AlertIcon, BankIcon, CheckIcon, ClockIcon, InfoIcon, LockIcon, XIcon } from '../components/icons';
 import { useAsyncAction } from '../hooks/useAsyncAction';
 import { errorMessage } from '../lib/errors';
 import { formatMoney } from '../lib/format';
@@ -18,10 +19,17 @@ export function SimulatedBankPage() {
   const navigate = useNavigate();
   const [order, setOrder] = useState<Order | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [timeUp, setTimeUp] = useState(false);
+  const onTimeUp = useCallback(() => setTimeUp(true), []);
 
   useEffect(() => {
     if (orderId) api.order(orderId).then(setOrder).catch((e) => setLoadError(errorMessage(e)));
   }, [orderId]);
+
+  // The payment request this page is for, and until when it can be approved (set by the shop's API).
+  // A real bank refuses an expired payment request, so the buttons stop working when the time is up.
+  const attempt = order?.paymentAttempts.find((a) => a.status === 'processing');
+  const closed = timeUp || (order !== null && !attempt);
 
   const decide = useAsyncAction(async (decision: 'approve' | 'decline') => {
     await api.bankDecision(providerPaymentId, decision);
@@ -67,12 +75,23 @@ export function SimulatedBankPage() {
             <dt>From</dt>
             <dd>Current account ···· 4821</dd>
           </dl>
+          {attempt && !closed && (
+            <p className="bank-timer">
+              <ClockIcon /> Approve within <Countdown until={attempt.approvalExpiresAt} from={attempt.createdAt} onElapsed={onTimeUp} />
+            </p>
+          )}
+          {closed && (
+            <p className="alert alert-error" role="alert">
+              <AlertIcon />
+              This payment request has expired or was already answered. Go back to the shop to try again.
+            </p>
+          )}
           <div className="bank-actions">
-            <button className="btn btn-primary btn-lg" onClick={() => void decide.run('approve')} disabled={decide.pending}>
+            <button className="btn btn-primary btn-lg" onClick={() => void decide.run('approve')} disabled={decide.pending || closed}>
               <CheckIcon />
               Approve
             </button>
-            <button className="btn btn-secondary btn-lg" onClick={() => void decide.run('decline')} disabled={decide.pending}>
+            <button className="btn btn-secondary btn-lg" onClick={() => void decide.run('decline')} disabled={decide.pending || closed}>
               <XIcon />
               Decline
             </button>

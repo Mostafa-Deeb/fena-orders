@@ -1,70 +1,62 @@
-import { Link, NavLink, Route, Routes } from 'react-router-dom';
-import { BoxIcon, CartIcon, StoreIcon } from './components/icons';
+import { useEffect } from 'react';
+import { Link, Route, Routes, useLocation } from 'react-router-dom';
+import { CartDrawer } from './components/CartDrawer';
+import { Footer } from './components/Footer';
+import { Header } from './components/Header';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { OrderDetailsPage } from './pages/OrderDetailsPage';
 import { OrdersPage } from './pages/OrdersPage';
+import { ProductPage } from './pages/ProductPage';
 import { ProductsPage } from './pages/ProductsPage';
 import { SimulatedBankPage } from './pages/SimulatedBankPage';
-import { CartProvider, useCart } from './state/cart';
-import { CountrySelect } from './components/CountrySelect';
+import { CartProvider } from './state/cart';
 import { CountryProvider } from './state/country';
 import { CustomerProvider } from './state/customer';
+import { ProductsProvider } from './state/products';
 
 export function App() {
   return (
     <CountryProvider>
-      <CustomerProvider>
-        <CartProvider>
-          <Header />
-          <main className="container">
-            <Routes>
-              <Route path="/" element={<ProductsPage />} />
-              <Route path="/checkout" element={<CheckoutPage />} />
-              <Route path="/orders" element={<OrdersPage />} />
-              <Route path="/orders/:id" element={<OrderDetailsPage />} />
-              <Route path="/bank/:providerPaymentId" element={<SimulatedBankPage />} />
-              <Route
-                path="*"
-                element={
-                  <div className="empty">
-                    <h1>Page not found</h1>
-                    <Link to="/" className="btn btn-primary">
-                      Back to the shop
-                    </Link>
-                  </div>
-                }
-              />
-            </Routes>
-          </main>
-        </CartProvider>
-      </CustomerProvider>
+      <ProductsProvider>
+        <CustomerProvider>
+          <CartProvider>
+            <ScrollToTop />
+            <Header />
+            <main className="container">
+              <Routes>
+                <Route path="/" element={<ProductsPage />} />
+                <Route path="/products/:id" element={<ProductPage />} />
+                <Route path="/checkout" element={<CheckoutPage />} />
+                <Route path="/orders" element={<OrdersPage />} />
+                <Route path="/orders/:id" element={<OrderDetailsPage />} />
+                <Route path="/bank/:providerPaymentId" element={<SimulatedBankPage />} />
+                <Route
+                  path="*"
+                  element={
+                    <div className="empty">
+                      <h1>Page not found</h1>
+                      <Link to="/" className="btn btn-primary">
+                        Back to the shop
+                      </Link>
+                    </div>
+                  }
+                />
+              </Routes>
+            </main>
+            <Footer />
+            <CartDrawer />
+          </CartProvider>
+        </CustomerProvider>
+      </ProductsProvider>
     </CountryProvider>
   );
 }
 
-function Header() {
-  const { count } = useCart();
-  return (
-    <header className="topbar">
-      <div className="topbar-inner">
-        <Link to="/" className="brand" aria-label="Nook home">
-          <span className="brand-mark" aria-hidden="true">N</span>
-          <span className="brand-name">Nook</span>
-        </Link>
-        <nav className="nav" aria-label="Main">
-          <NavLink to="/" end>
-            <StoreIcon /> <span>Shop</span>
-          </NavLink>
-          <NavLink to="/orders">
-            <BoxIcon /> <span>Orders</span>
-          </NavLink>
-          <NavLink to="/checkout" className="nav-cart" aria-label={`Cart, ${count} ${count === 1 ? 'item' : 'items'}`}>
-            <CartIcon /> <span>Cart</span>
-            {count > 0 && <span className="cart-count">{count}</span>}
-          </NavLink>
-        </nav>
-        <CountrySelect />
-      </div>
-    </header>
-  );
+/** New page, top of the page (a router doesn't do this by itself). Filters on the shop page keep the position. */
+function ScrollToTop() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [pathname]);
+  return null;
 }

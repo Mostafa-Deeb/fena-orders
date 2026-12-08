@@ -1,144 +1,166 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { api, type Product } from '../api';
-import { CheckIcon } from '../components/icons';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ArrowRightIcon, SearchIcon, SparkleIcon } from '../components/icons';
 import { ProductArt } from '../components/ProductArt';
-import { QuantityStepper } from '../components/QuantityStepper';
-import { errorMessage } from '../lib/errors';
-import { flagOf, formatMoney, priceIn, withVat } from '../lib/format';
-import { useCart } from '../state/cart';
+import { ProductCard } from '../components/ProductCard';
+import { CATEGORIES, categoryLabel, categoryOf, isCategory, isSort, queryCatalog, SORTS, type CategorySlug } from '../lib/catalog';
+import { flagOf } from '../lib/format';
 import { useCountry } from '../state/country';
+import { useProducts } from '../state/products';
 
+/** The shop: home (hero + categories + everything), a category, or search results, all driven by the URL. */
 export function ProductsPage() {
-  const [products, setProducts] = useState<Product[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { products, error } = useProducts();
   const { country, error: countryError } = useCountry();
-
-  useEffect(() => {
-    api.products().then(setProducts).catch((e) => setError(errorMessage(e)));
-  }, []);
+  const [params, setParams] = useSearchParams();
+  const category = isCategory(params.get('category')) ? (params.get('category') as CategorySlug) : undefined;
+  const search = params.get('q')?.trim() || undefined;
+  const sort = isSort(params.get('sort')) ? params.get('sort')! : 'featured';
+  const isHome = !category && !search;
 
   if (error ?? countryError) return <p className="alert alert-error">{error ?? countryError}</p>;
 
-  return (
-    <section>
-      <header className="page-head">
-        <div>
-          <h1>Shop</h1>
-          <p className="muted">
-            {country ? (
-              <>
-                Prices for delivery to <span aria-hidden="true">{flagOf(country.code)}</span> {country.name}, including
-                VAT.
-              </>
-            ) : (
-              'Loading prices…'
-            )}
-          </p>
-        </div>
-      </header>
+  const results = products && country ? queryCatalog(products, { category, search, sort: sort as never, currency: country.currency }) : null;
 
-      {!products || !country ? (
-        <div className="grid" aria-busy="true" aria-label="Loading products">
-          {Array.from({ length: 4 }, (_, i) => (
-            <div key={i} className="card product skeleton" />
-          ))}
+  function setSort(value: string) {
+    const next = new URLSearchParams(params);
+    if (value === 'featured') next.delete('sort');
+    else next.set('sort', value);
+    setParams(next, { replace: true });
+  }
+
+  return (
+    <>
+      {isHome && products && <Hero />}
+      {isHome && products && <CategoryTiles counts={countByCategory(products)} />}
+
+      <section className="shop-section" aria-labelledby="results-title">
+        <div className="shop-head">
+          <div>
+            {category && (
+              <nav className="breadcrumb" aria-label="Breadcrumb">
+                <Link to="/">Shop</Link> <span aria-hidden="true">/</span> <span>{categoryLabel(category)}</span>
+              </nav>
+            )}
+            <h1 id="results-title" className={isHome ? 'section-title' : undefined}>
+              {search ? <>Results for “{search}”</> : category ? categoryLabel(category) : 'All products'}
+            </h1>
+            <p className="muted">
+              {category && `${CATEGORIES.find((c) => c.slug === category)?.blurb}. `}
+              {country && (
+                <>
+                  Prices for delivery to <span aria-hidden="true">{flagOf(country.code)}</span> {country.name}, VAT included.
+                </>
+              )}
+            </p>
+          </div>
+          <div className="toolbar">
+            {results && (
+              <span className="muted small" aria-live="polite">
+                {results.length} {results.length === 1 ? 'product' : 'products'}
+              </span>
+            )}
+            <label className="sort">
+              <span className="sr-only">Sort by</span>
+              <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort by">
+                {SORTS.map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
         </div>
-      ) : (
-        <div className="grid">
-          {products.map((p) => (
-            <ProductCard key={p.id} product={p} />
-          ))}
+
+        {!results ? (
+          <div className="product-grid" aria-busy="true" aria-label="Loading products">
+            {Array.from({ length: 8 }, (_, i) => (
+              <div key={i} className="product-card skeleton" />
+            ))}
+          </div>
+        ) : results.length === 0 ? (
+          <div className="empty">
+            <span className="empty-icon" aria-hidden="true">
+              <SearchIcon />
+            </span>
+            <h2>No products found</h2>
+            <p className="muted">Try another word, or browse a category.</p>
+            <Link to="/" className="btn btn-secondary">
+              See all products
+            </Link>
+          </div>
+        ) : (
+          <div className="product-grid">
+            {results.map((p) => (
+              <ProductCard key={p.id} product={p} />
+            ))}
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function countByCategory(products: { category: string | null }[]): Record<CategorySlug, number> {
+  const counts: Record<CategorySlug, number> = { furniture: 0, electronics: 0, home: 0 };
+  for (const p of products) counts[categoryOf(p as never)]++;
+  return counts;
+}
+
+function Hero() {
+  return (
+    <section className="hero">
+      <div className="hero-copy">
+        <span className="hero-kicker">
+          <SparkleIcon /> New season
+        </span>
+        <h1>Furniture and tech for calmer homes</h1>
+        <p>Solid wood, soft fabrics and quiet electronics, delivered to the UK and Ireland. Pay straight from your bank.</p>
+        <div className="hero-actions">
+          <Link to="/?category=furniture" className="btn btn-dark btn-lg">
+            Shop furniture <ArrowRightIcon />
+          </Link>
+          <Link to="/?category=electronics" className="btn btn-light btn-lg">
+            Shop electronics
+          </Link>
         </div>
-      )}
+      </div>
+      <div className="hero-art" aria-hidden="true">
+        <div className="hero-tile hero-tile-a">
+          <ProductArt product={{ name: 'Linen Armchair', category: 'furniture' }} size="hero" />
+        </div>
+        <div className="hero-tile hero-tile-b">
+          <ProductArt product={{ name: 'Smart Speaker', category: 'electronics' }} size="hero" />
+        </div>
+        <div className="hero-tile hero-tile-c">
+          <ProductArt product={{ name: 'Ceramic Vase', category: null }} size="hero" />
+        </div>
+      </div>
     </section>
   );
 }
 
-function StockPill({ product }: { product: Product }) {
-  if (product.inStock > 0) {
-    const low = product.inStock <= 5;
-    return (
-      <span className={`pill ${low ? 'pill-warn' : 'pill-ok'}`}>
-        {low ? `Only ${product.inStock} left` : `${product.inStock} in stock`}
-      </span>
-    );
-  }
-  return product.allowSellingWhenOutOfStock ? (
-    <span className="pill pill-info">Backorder</span>
-  ) : (
-    <span className="pill pill-muted">Out of stock</span>
-  );
-}
+const TILE_ART: Record<CategorySlug, { name: string; category: string | null }> = {
+  furniture: { name: 'Oak Dining Table', category: 'furniture' },
+  electronics: { name: 'Noise-Cancelling Headphones', category: 'electronics' },
+  home: { name: 'Desk Lamp', category: null },
+};
 
-function ProductCard({ product }: { product: Product }) {
-  const { country } = useCountry();
-  const cart = useCart();
-  const [quantity, setQuantity] = useState(1);
-  const [added, setAdded] = useState(false);
-
-  if (!country) return null;
-  const { currency } = country;
-  const net = priceIn(product, currency);
-  const price = net === undefined ? undefined : withVat(net, country.vatRateBps);
-  const inCart = cart.quantityOf(product.id);
-  // Stock is checked again by the API at review and when the order is placed; this only avoids an obvious no.
-  const canAddMore = product.allowSellingWhenOutOfStock || inCart + quantity <= product.inStock;
-  const unavailable = price === undefined || (!product.allowSellingWhenOutOfStock && product.inStock <= 0);
-
-  function add() {
-    cart.add(product.id, quantity);
-    setQuantity(1);
-    setAdded(true);
-    setTimeout(() => setAdded(false), 1500);
-  }
-
+function CategoryTiles({ counts }: { counts: Record<CategorySlug, number> }) {
   return (
-    <article className={`card product${unavailable ? ' is-unavailable' : ''}`}>
-      <ProductArt product={product} />
-      <div className="product-body">
-        <div className="product-meta">
-          {product.category && <span className="category">{product.category}</span>}
-          <StockPill product={product} />
-        </div>
-        <h3>{product.name}</h3>
-        <p className="muted">{product.shortDescription}</p>
-        {product.inStock <= 0 && product.allowSellingWhenOutOfStock && (
-          <p className="hint">Ships when back in stock.</p>
-        )}
-        <p className="price">
-          {price === undefined ? (
-            // Safety net: priceList fields are optional. The seed data has both prices for every product.
-            <span className="muted">Not available in {currency}</span>
-          ) : (
-            <>
-              <span className="price-amount">{formatMoney(price, currency)}</span>{' '}
-              <span className="price-note">incl. VAT</span>
-            </>
-          )}
-        </p>
-        {!unavailable && (
-          <div className="add">
-            <QuantityStepper value={quantity} onChange={setQuantity} label={`Quantity of ${product.name}`} />
-            <button className={`btn ${added ? 'btn-success' : 'btn-primary'}`} onClick={add} disabled={!canAddMore}>
-              {added && <CheckIcon />}
-              {added ? 'Added' : 'Add to cart'}
-            </button>
-          </div>
-        )}
-        {!canAddMore && !unavailable && (
-          <p className="hint">
-            {inCart >= product.inStock
-              ? 'You already have all the stock in your cart.'
-              : `Only ${product.inStock - inCart} more available.`}
-          </p>
-        )}
-        {inCart > 0 && (
-          <p className="hint hint-ok">
-            <CheckIcon /> {inCart} in your <Link to="/checkout">cart</Link>
-          </p>
-        )}
-      </div>
-    </article>
+    <section className="category-tiles" aria-label="Shop by category">
+      {CATEGORIES.map((c) => (
+        <Link key={c.slug} to={`/?category=${c.slug}`} className={`category-tile tile-${c.slug}`}>
+          <ProductArt product={TILE_ART[c.slug]} size="small" />
+          <span className="category-tile-text">
+            <strong>{c.label}</strong>
+            <span>
+              {c.blurb} · {counts[c.slug]} items
+            </span>
+          </span>
+          <ArrowRightIcon className="category-tile-arrow" />
+        </Link>
+      ))}
+    </section>
   );
 }

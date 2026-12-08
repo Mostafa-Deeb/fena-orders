@@ -10,21 +10,16 @@ import { StatusBadge } from '../components/StatusBadge';
 import { Totals } from '../components/Totals';
 import { errorMessage } from '../lib/errors';
 import { flagOf, formatDateTime, formatMoney, humanize } from '../lib/format';
-import { useCustomer } from '../state/customer';
 
 const POLL_MS = 2000;
 
 /** Statuses whose result arrives later (bank webhook, refund worker), so the page keeps asking the API. */
 const WAITING = new Set(['processing', 'refund_pending']);
 
-/** The order was paid at some point: the bank confirmed this customer. */
-const PAID = new Set(['paid', 'refund_pending', 'refunded']);
-
 export function OrderDetailsPage() {
   const { id = '' } = useParams();
   const [order, setOrder] = useState<Order | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { remember } = useCustomer();
 
   const load = useCallback(async () => {
     try {
@@ -38,13 +33,6 @@ export function OrderDetailsPage() {
   useEffect(() => {
     void load();
   }, [load]);
-
-  // A paid order verifies the customer (the bank confirmed the payment), so remember their email on this
-  // device: "My orders" can show their orders from now on. Never on order creation alone.
-  const paidBy = order && PAID.has(order.paymentStatus) ? order.customerEmail : null;
-  useEffect(() => {
-    if (paidBy) remember(paidBy);
-  }, [paidBy]); // `remember` is a new function each render; the email is what matters
 
   // Poll while waiting for the bank or the refund, or for the expiry job once the time to pay has passed
   // (still 'pending' for a few seconds, but no longer payable). Stops when the status settles or the page closes.
@@ -207,12 +195,23 @@ function StatusMessage({ order, onDeadline }: { order: Order; onDeadline: () => 
       ) : (
         <p className="status-message muted">The time to pay has passed. Updating…</p>
       );
-    case 'processing':
+    case 'processing': {
+      // The attempt waiting at the bank. Its own deadline replaces the order's 10 minutes (see payments.service).
+      const atBank = [...order.paymentAttempts].reverse().find((a) => a.status === 'processing');
       return (
-        <p className="status-message">
-          <strong>Payment started.</strong> Approve it at your bank; this page updates by itself.
-        </p>
+        <div className="status-message">
+          <p>
+            <strong>Payment started.</strong> Approve it at your bank; this page updates by itself.
+          </p>
+          {atBank && (
+            <p className="time-left">
+              <ClockIcon /> Time left to approve at your bank:{' '}
+              <Countdown until={atBank.approvalExpiresAt} from={atBank.createdAt} onElapsed={onDeadline} />
+            </p>
+          )}
+        </div>
       );
+    }
     case 'paid':
       return (
         <p className="status-message">

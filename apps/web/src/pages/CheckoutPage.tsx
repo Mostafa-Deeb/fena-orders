@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, type OrderRequest, type Product, type Quote } from '../api';
+import { api, type OrderRequest, type Quote } from '../api';
 import { AlertIcon, ArrowLeftIcon, CartIcon, ClockIcon, InfoIcon, LockIcon, TagIcon, TrashIcon } from '../components/icons';
 import { ProductArt } from '../components/ProductArt';
 import { QuantityStepper } from '../components/QuantityStepper';
 import { Totals } from '../components/Totals';
 import { useAsyncAction } from '../hooks/useAsyncAction';
-import { errorMessage } from '../lib/errors';
 import { formatMoney, priceIn, withVat } from '../lib/format';
 import { useCart } from '../state/cart';
 import { useCountry } from '../state/country';
 import { useCustomer } from '../state/customer';
+import { useProducts } from '../state/products';
 
 /**
  * One Idempotency-Key per order request. Clicking "Place order" again, or retrying after a lost response,
@@ -33,19 +33,11 @@ export function CheckoutPage() {
   const navigate = useNavigate();
   const keyFor = useIdempotencyKey();
 
-  const [products, setProducts] = useState<Map<string, Product>>(new Map());
-  const [productsError, setProductsError] = useState<string | null>(null);
+  const { byId: products, error: productsError } = useProducts();
   const [email, setEmail] = useState(customer.email ?? ''); // remembered from an earlier order on this device
   const [couponCode, setCouponCode] = useState('');
   // The quote is shown only while it matches the form exactly; any edit means "review again".
   const [quoted, setQuoted] = useState<{ request: string; quote: Quote } | null>(null);
-
-  useEffect(() => {
-    api
-      .products()
-      .then((list) => setProducts(new Map(list.map((p) => [p.id, p]))))
-      .catch((e) => setProductsError(errorMessage(e)));
-  }, []);
 
   const request: OrderRequest = {
     email: email.trim(),
@@ -62,6 +54,9 @@ export function CheckoutPage() {
 
   const place = useAsyncAction(async () => {
     const order = await api.createOrder(request, keyFor(request));
+    // Remember who ordered on this device, so "My orders" shows their orders, an expired one included.
+    // A different email later replaces it: one customer at a time.
+    customer.remember(request.email);
     cart.clear();
     navigate(`/orders/${order.id}`);
   });

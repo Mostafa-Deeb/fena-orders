@@ -1,16 +1,26 @@
 import type { ComponentType, SVGProps } from 'react';
-import { HeadphonesIcon, LampIcon, MonitorIcon, SofaIcon, TableIcon } from './icons';
+import {
+  BlanketIcon, BookshelfIcon, CandleIcon, ChairIcon, HeadphonesIcon, KeyboardIcon, LampIcon, MonitorIcon, SofaIcon,
+  SpeakerIcon, TableIcon, VaseIcon,
+} from './icons';
 
 /**
- * The provided product data has no images, so each product gets a tile: a gradient by category and a glyph
- * that fits the product. Purely decorative.
+ * The provided product data has no images, so each product gets a "studio shot": a soft backdrop tinted by
+ * category and a line drawing that fits the product. Purely decorative.
  */
 const GLYPHS: [RegExp, ComponentType<SVGProps<SVGSVGElement>>][] = [
-  [/headphone|audio|speaker/i, HeadphonesIcon],
+  [/headphone|earbud/i, HeadphonesIcon],
+  [/speaker|audio/i, SpeakerIcon],
+  [/keyboard/i, KeyboardIcon],
   [/monitor|screen|display|tv/i, MonitorIcon],
   [/lamp|light/i, LampIcon],
+  [/candle/i, CandleIcon],
+  [/vase/i, VaseIcon],
+  [/blanket|throw/i, BlanketIcon],
+  [/bookshelf|shelf|shelves/i, BookshelfIcon],
+  [/armchair|sofa|couch/i, SofaIcon],
+  [/chair|stool/i, ChairIcon],
   [/table|desk/i, TableIcon],
-  [/chair|sofa|armchair|couch/i, SofaIcon],
 ];
 
 interface ArtProduct {
@@ -21,14 +31,14 @@ interface ArtProduct {
 function glyphFor(product: ArtProduct) {
   const match = GLYPHS.find(([pattern]) => pattern.test(product.name));
   if (match) return match[1];
-  return product.category === 'electronics' ? MonitorIcon : product.category === 'furniture' ? SofaIcon : LampIcon;
+  return product.category === 'electronics' ? MonitorIcon : product.category === 'furniture' ? SofaIcon : VaseIcon;
 }
 
-export function ProductArt({ product, size = 'large' }: { product: ArtProduct; size?: 'large' | 'small' }) {
+export function ProductArt({ product, size = 'large' }: { product: ArtProduct; size?: 'large' | 'small' | 'hero' }) {
   const Glyph = glyphFor(product);
   return (
     <div className={`art art-${product.category ?? 'other'} art-${size}`} aria-hidden="true">
-      <Glyph />
+      <Glyph className="art-glyph" />
     </div>
   );
 }
