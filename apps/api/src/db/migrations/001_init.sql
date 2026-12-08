@@ -66,6 +66,8 @@ CREATE TABLE orders (
   updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX orders_customer_idx ON orders (customer_id, created_at DESC);
+-- The orders list: newest first, one page at a time from a (created_at, id) cursor.
+CREATE INDEX orders_created_idx ON orders (created_at DESC, id DESC);
 -- Lets the expiry sweeper find due orders cheaply.
 CREATE INDEX orders_pending_expiry_idx ON orders (expires_at) WHERE payment_status = 'pending';
 

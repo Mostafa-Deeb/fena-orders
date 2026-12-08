@@ -3,6 +3,7 @@
  * (`... WHERE id = $1 AND payment_status = 'pending'`) so concurrent requests, the expiry job
  * and multiple API instances can never both "win" -- the DB is the source of truth.
  */
+import { z } from 'zod';
 import { config } from '../../config.js';
 import { isUniqueViolation, pool, withTransaction, type Queryable } from '../../db/pool.js';
 import { DomainError, notFound } from '../../domain/errors.js';
@@ -116,14 +117,57 @@ export async function scheduleExpiry(orderId: string, ttlSeconds: number) {
   });
 }
 
-export async function listOrders() {
-  // TODO: pagination + optional filter by customer email
-  const { rows } = await pool.query(
+export interface OrderSummary {
+  id: string;
+  customerEmail: string;
+  currency: string;
+  totalMinor: number;
+  status: string;
+  paymentStatus: string;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+/**
+ * Newest first, one page at a time. Cursor (keyset) pagination, not page numbers: new orders arrive all the
+ * time, and with OFFSET each one would shift every row down, so the next page would repeat an order.
+ * The cursor holds the last row's (created_at, id); the next page starts strictly after it. id breaks ties
+ * between orders created in the same microsecond.
+ */
+export async function listOrders(opts: { limit: number; cursor?: string }) {
+  const after = opts.cursor ? decodeCursor(opts.cursor) : null;
+  const { rows } = await pool.query<OrderSummary & { cursorCreatedAt: string }>(
     `SELECT id, customer_email AS "customerEmail", currency, total_minor AS "totalMinor",
-            status, payment_status AS "paymentStatus", expires_at AS "expiresAt", created_at AS "createdAt"
-       FROM orders ORDER BY created_at DESC LIMIT 100`,
+            status, payment_status AS "paymentStatus", expires_at AS "expiresAt", created_at AS "createdAt",
+            created_at::text AS "cursorCreatedAt"
+       FROM orders
+      WHERE $1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2::uuid)
+      ORDER BY created_at DESC, id DESC
+      LIMIT $3`,
+    [after?.createdAt ?? null, after?.id ?? null, opts.limit + 1], // one extra row tells us a next page exists
   );
-  return rows;
+  const page = rows.slice(0, opts.limit);
+  const last = page.at(-1);
+  return {
+    items: page.map(({ cursorCreatedAt: _, ...order }) => order),
+    nextCursor: rows.length > opts.limit && last ? encodeCursor(last.cursorCreatedAt, last.id) : null,
+  };
+}
+
+// created_at goes into the cursor as Postgres text, not a JS Date: a Date keeps only milliseconds, so the
+// next page would skip or repeat orders created in the same millisecond.
+function encodeCursor(createdAt: string, id: string): string {
+  return Buffer.from(JSON.stringify({ createdAt, id })).toString('base64url');
+}
+
+const cursorSchema = z.object({ createdAt: z.string().refine((s) => !Number.isNaN(Date.parse(s))), id: z.uuid() });
+
+function decodeCursor(cursor: string): { createdAt: string; id: string } {
+  try {
+    return cursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')));
+  } catch {
+    throw new DomainError('invalid_cursor', 'The cursor is not valid; use nextCursor from the previous page', 400);
+  }
 }
 
 export type OrderAction = 'pay' | 'refund';

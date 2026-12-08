@@ -44,7 +44,7 @@ docs/                architecture diagram and notes
 | GET  | /api/products | Browse products |
 | POST | /api/orders/quote | Price preview (review screen) |
 | POST | /api/orders | Create order. Optional `Idempotency-Key` header: a repeat returns the same order |
-| GET  | /api/orders | List orders |
+| GET  | /api/orders | List orders, newest first: `{ items, nextCursor }`. `?limit=` 1-100 (default 20), `?cursor=` the previous page's `nextCursor` |
 | GET  | /api/orders/:id | Order details, statuses, attempts |
 | POST | /api/orders/:id/payments | Start a payment, returns the bank redirect URL (a repeat returns the same link) |
 | POST | /api/orders/:id/refund | Request a full refund, 202 (processed by the worker; a repeat is accepted, not duplicated) |

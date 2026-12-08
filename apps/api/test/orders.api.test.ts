@@ -186,3 +186,82 @@ describe('order expiry', () => {
     expect(Object.fromEntries(statuses.rows.map((r) => [r.id, r.payment_status]))).toEqual({ [a]: 'expired', [b]: 'pending' });
   });
 });
+
+describe('GET /api/orders (pagination)', () => {
+  /** Inserts bare orders with exact creation times, so ties and sub-millisecond gaps are certain. */
+  async function insertOrdersAt(createdAts: string[]): Promise<void> {
+    for (const createdAt of createdAts) {
+      await pool.query(
+        `INSERT INTO orders (customer_id, customer_email, delivery_country, currency, subtotal_minor, discount_minor,
+                             vat_rate_bps, vat_minor, total_minor, expires_at, created_at)
+         VALUES ('cus_001', 'olivia@example.com', 'GB', 'GBP', 1000, 0, 2000, 200, 1200, now(), $1)`,
+        [createdAt],
+      );
+    }
+  }
+
+  /** Follows nextCursor until the last page; returns every page's ids. */
+  async function allPages(limit: number): Promise<string[][]> {
+    const pages: string[][] = [];
+    let cursor: string | null = null;
+    do {
+      const res = await request(app).get('/api/orders').query({ limit, ...(cursor ? { cursor } : {}) });
+      expect(res.status).toBe(200);
+      pages.push(res.body.items.map((o: { id: string }) => o.id));
+      cursor = res.body.nextCursor;
+    } while (cursor);
+    return pages;
+  }
+
+  it('pages through every order newest first, with no repeats or gaps', async () => {
+    await insertOrdersAt([
+      '2026-12-01 10:00:01+00',
+      '2026-12-01 10:00:00.000300+00', // these two in the same microsecond: id decides the order
+      '2026-12-01 10:00:00.000300+00',
+      '2026-12-01 10:00:00.000200+00', // same millisecond as the two above, different microsecond
+      '2026-12-01 10:00:00.000100+00',
+    ]);
+    const { rows } = await pool.query<{ id: string }>(`SELECT id FROM orders ORDER BY created_at DESC, id DESC`);
+
+    const pages = await allPages(2);
+    expect(pages.map((p) => p.length)).toEqual([2, 2, 1]);
+    expect(pages.flat()).toEqual(rows.map((r) => r.id));
+  });
+
+  it('does not repeat an order on the next page when a new order arrives in between', async () => {
+    await insertOrdersAt(['2026-12-01 10:00:03+00', '2026-12-01 10:00:02+00', '2026-12-01 10:00:01+00']);
+    const first = await request(app).get('/api/orders').query({ limit: 2 });
+
+    await request(app).post('/api/orders').send(oliviaOrder).expect(201); // newer than everything listed
+
+    const second = await request(app).get('/api/orders').query({ limit: 2, cursor: first.body.nextCursor });
+    const firstIds: string[] = first.body.items.map((o: { id: string }) => o.id);
+    const secondIds: string[] = second.body.items.map((o: { id: string }) => o.id);
+    expect(secondIds).toHaveLength(1);
+    expect(firstIds).not.toContain(secondIds[0]);
+    expect(second.body.nextCursor).toBeNull();
+  });
+
+  it('returns 20 per page by default, with no cursor on the last page', async () => {
+    await insertOrdersAt(Array.from({ length: 21 }, (_, i) => `2026-12-01 10:00:${String(i).padStart(2, '0')}+00`));
+    const res = await request(app).get('/api/orders');
+    expect(res.body.items).toHaveLength(20);
+    expect(res.body.items[0]).toMatchObject({ customerEmail: 'olivia@example.com', totalMinor: 1200, currency: 'GBP' });
+    const last = await request(app).get('/api/orders').query({ cursor: res.body.nextCursor });
+    expect(last.body.items).toHaveLength(1);
+    expect(last.body.nextCursor).toBeNull();
+  });
+
+  it('rejects a page size outside 1-100 and a cursor it did not issue', async () => {
+    for (const limit of [0, 101, 'abc']) {
+      const res = await request(app).get('/api/orders').query({ limit });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('validation_error');
+    }
+    for (const cursor of ['garbage', Buffer.from('{"createdAt":"x","id":"y"}').toString('base64url')]) {
+      const res = await request(app).get('/api/orders').query({ cursor });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('invalid_cursor');
+    }
+  });
+});

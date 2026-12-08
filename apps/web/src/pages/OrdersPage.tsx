@@ -7,7 +7,8 @@ export function OrdersPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.orders().then(setOrders).catch((e: Error) => setError(e.message));
+    // TODO: "Load more" button using page.nextCursor
+    api.orders().then((page) => setOrders(page.items)).catch((e: Error) => setError(e.message));
   }, []);
 
   if (error) return <p className="error">{error}</p>;

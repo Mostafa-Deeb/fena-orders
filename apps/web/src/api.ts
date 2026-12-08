@@ -20,6 +20,12 @@ export interface OrderSummary {
   createdAt: string;
 }
 
+/** One page of a list. Pass nextCursor back to get the next page; null means this was the last one. */
+export interface Page<T> {
+  items: T[];
+  nextCursor: string | null;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) {
     super(message);
@@ -38,7 +44,8 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   products: () => http<Product[]>('/api/products'),
-  orders: () => http<OrderSummary[]>('/api/orders'),
+  orders: (cursor?: string) =>
+    http<Page<OrderSummary>>(`/api/orders${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`),
   order: (id: string) => http<Record<string, unknown>>(`/api/orders/${id}`),
   // TODO: type the request/response once the API is implemented
   quote: (body: unknown) => http('/api/orders/quote', { method: 'POST', body: JSON.stringify(body) }),

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import * as orders from './orders.service.js';
-import { createOrderSchema } from './orders.schemas.js';
+import { createOrderSchema, listOrdersQuerySchema } from './orders.schemas.js';
 import { requestRefund, startPayment } from '../payments/payments.service.js';
 
 export const ordersRouter = Router();
@@ -16,8 +16,9 @@ ordersRouter.post('/', async (req, res) => {
   res.status(created ? 201 : 200).json(order);
 });
 
-ordersRouter.get('/', async (_req, res) => {
-  res.json(await orders.listOrders());
+// Newest first. Returns { items, nextCursor }; pass nextCursor back as ?cursor= for the next page (null: last page).
+ordersRouter.get('/', async (req, res) => {
+  res.json(await orders.listOrders(listOrdersQuerySchema.parse(req.query)));
 });
 
 ordersRouter.get('/:id', async (req, res) => {
