@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../../config.js';
 import { DomainError } from '../../domain/errors.js';
 import { simulateBankDecision, type PaymentWebhookEvent } from './payment.provider.js';
-import { handlePaymentWebhook } from './payments.service.js';
+import { assertBankCanDecide, handlePaymentWebhook } from './payments.service.js';
 import { verifyWebhook } from './webhook-signature.js';
 
 const webhookEventSchema = z.object({
@@ -29,8 +29,12 @@ export const simulatedBankRouter = Router();
 
 const decisionSchema = z.object({ decision: z.enum(['approve', 'decline']) });
 
-simulatedBankRouter.post('/payments/:providerPaymentId/decision', (req, res) => {
+simulatedBankRouter.post('/payments/:providerPaymentId/decision', async (req, res) => {
   const { decision } = decisionSchema.parse(req.body);
-  simulateBankDecision(req.params.providerPaymentId, decision);
+  const { providerPaymentId } = req.params;
+  await assertBankCanDecide(providerPaymentId); // 404 unknown, 409 expired or already answered
+  if (!simulateBankDecision(providerPaymentId, decision)) {
+    throw new DomainError('payment_closed', 'This payment request has expired or was already answered', 409);
+  }
   res.status(202).json({ accepted: true }); // result arrives later, by webhook
 });

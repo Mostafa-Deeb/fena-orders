@@ -1,24 +1,28 @@
 # Production readiness
 
-- **Customer verification**: today placing an order is what makes the browser remember a customer's email
-  and show "My orders". In production, verify the email itself before showing orders or pre-filling
-  checkout: send a one-time code or a sign-in link to the customer's address (the brief requires the customer
-  to exist already, so this is a sign-in, not a registration).
-- **Auth**: customer authentication, orders scoped to the signed-in customer, an admin role for order management.
+- **Auth**: customers sign in with a one-time code or link sent to their email (they already exist, so this
+  is a sign-in, not a registration). Orders are then scoped to the signed-in customer instead of "the email
+  this browser remembers", and an admin role handles order management.
 - **Payments**: a real open banking provider with signed webhooks, plus:
   - **Settlement delays**: after the customer approves, some payments take time to settle (UK Faster
-    Payments usually seconds but up to 2 hours; standard SEPA transfers the next business day). The order
-    would stay `processing` until settled, with a maximum wait (e.g. 3 days) before cancelling.
+    Payments usually seconds but up to 2 hours; standard SEPA transfers the next business day). That clashes
+    with a strict 10-minute expiry, so it is a PM decision: count an order as paid once the bank has
+    authorised it and settle later, or keep expiring and refund late money as today.
   - **Reconciliation job**: if a webhook never arrives, a worker asks the provider for the payment status.
-    The sweeper would also ask before timing out a payment, so a customer who approved at 14:59 but whose
-    webhook was delayed is paid rather than refunded. (Late money is already refunded automatically.)
-- **Email**: a real provider, templates, and alerts for notifications that failed after all retries.
-- **Refunds**: an alert and a support queue for refunds that failed after all retries.
+    The sweeper would also ask before timing out a payment, and the deadline would be checked against the
+    bank's approval time rather than when the webhook arrives, so a customer who approved at 9:59 but whose
+    webhook was delayed is paid rather than refunded. (Today late money is refunded automatically.)
+  - **Cancel at the provider**: when one payment pays an order, any other one still open is cancelled in our
+    database today; production also calls the provider's cancel endpoint, so the bank refuses it.
+- **Email**: a real provider and templates, with the notification id as its idempotency key so a retry
+  can't send the same email twice.
+- **Refunds**: a support queue for refunds that failed after all retries (the money is still owed).
 - **Infrastructure**: containers, managed Postgres with backups, separate API and worker deployments,
   autoscaling, a secrets manager (webhook secret, DB credentials), CI/CD with migrations as a release step.
 - **Observability**: structured logs with request and order ids, metrics (orders, payment failures, queue
-  depth, retries), tracing, alerts.
-- **Security**: rate limiting, input limits, CORS, Helmet, dependency scanning, GDPR handling of customer emails.
+  depth, retries), tracing, and alerts on failed emails and refunds, webhooks for unknown payments (all
+  logged today) and rejected webhook signatures.
+- **Security**: input limits, CORS, Helmet, dependency scanning (rate limiting and GDPR are under Scaling).
 - **Scaling**, added as load requires (dashed boxes in the [architecture diagram](architecture.md)):
   - **Traffic**: browsing is most of it, and the product and country lists are the same for everyone, so
     they go behind a CDN or HTTP cache with a short lifetime (e.g. 60 seconds). Rate limiting and a WAF at

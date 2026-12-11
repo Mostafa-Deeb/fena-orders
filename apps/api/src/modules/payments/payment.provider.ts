@@ -24,17 +24,26 @@ export async function createPayment(orderId: string, _amountMinor: number) {
   return { providerPaymentId, redirectUrl };
 }
 
+// Payment requests the bank has already answered. The webhook takes a second to arrive, so the database
+// still says 'processing' in that second; this stops a second click (another tab) from also being sent.
+// In memory, like the rest of this simulation: a real bank keeps this on its side.
+const decided = new Set<string>();
+
 /**
  * Called by the simulated bank page when the customer clicks Approve / Decline.
  * Sends the webhook after a short delay, like a real provider, without blocking the caller.
+ * Returns false if this payment request was already answered.
  */
-export function simulateBankDecision(providerPaymentId: string, decision: 'approve' | 'decline') {
+export function simulateBankDecision(providerPaymentId: string, decision: 'approve' | 'decline'): boolean {
+  if (decided.has(providerPaymentId)) return false;
+  decided.add(providerPaymentId);
   const event: PaymentWebhookEvent = {
     id: `sim_evt_${randomUUID()}`,
     type: decision === 'approve' ? 'payment.succeeded' : 'payment.failed',
     data: { providerPaymentId, ...(decision === 'decline' ? { reason: 'declined_by_customer' } : {}) },
   };
   setTimeout(() => void sendWebhook(event), 1000);
+  return true;
 }
 
 async function sendWebhook(event: PaymentWebhookEvent) {

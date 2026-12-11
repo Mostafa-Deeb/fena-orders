@@ -110,6 +110,28 @@ describe('POST /api/orders', () => {
     expect(await countOrders()).toBe(1);
   });
 
+  it('same Idempotency-Key for the last item in stock: the repeat gets the order, not "out of stock"', async () => {
+    await pool.query(`UPDATE products SET in_stock = 1 WHERE id = 'prd_001'`);
+    const send = () => request(app).post('/api/orders').set('Idempotency-Key', 'key-last')
+      .send({ email: 'olivia@example.com', items: [{ productId: 'prd_001', quantity: 1 }] });
+
+    // Both requests pass the key check, then wait on the product lock. The first takes the last item;
+    // the second then sees 0 in stock, but it is a repeat of the first, so it must get the same order.
+    const blocker = await pool.connect();
+    await blocker.query('BEGIN');
+    await blocker.query(`SELECT 1 FROM products WHERE id = 'prd_001' FOR UPDATE`);
+    const both = Promise.all([send(), send()]);
+    await new Promise((r) => setTimeout(r, 300));
+    await blocker.query('COMMIT');
+    blocker.release();
+
+    const [a, b] = await both;
+    expect([a.status, b.status].sort()).toEqual([200, 201]);
+    expect(a.body.id).toBe(b.body.id);
+    expect(await stockOf('prd_001')).toBe(0);
+    expect(await countOrders()).toBe(1);
+  });
+
   it('rejects an Idempotency-Key that another customer already used', async () => {
     await request(app).post('/api/orders').set('Idempotency-Key', 'key-2').send(oliviaOrder);
     const res = await request(app).post('/api/orders').set('Idempotency-Key', 'key-2')

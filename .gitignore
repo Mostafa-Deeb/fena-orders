@@ -3,6 +3,7 @@ dist
 .env
 *.log
 coverage
+*.tsbuildinfo
 
 # editor / OS / local AI tool settings
 .DS_Store

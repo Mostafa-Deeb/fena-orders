@@ -27,6 +27,13 @@ export function OrderActions({ order, onPay, onRefund }: Props) {
           {pay.pending ? 'Opening your bank…' : 'Pay now'}
         </button>
       )}
+      {order.availableActions.includes('continue_payment') && (
+        // Left the bank page without deciding: the same Pay call returns the live bank link.
+        <button className="btn btn-primary" onClick={() => void pay.run()} disabled={busy}>
+          {pay.pending ? <span className="spinner" aria-hidden="true" /> : <LockIcon />}
+          {pay.pending ? 'Opening your bank…' : 'Continue at your bank'}
+        </button>
+      )}
       {order.availableActions.includes('refund') && (
         <button className="btn btn-secondary" onClick={() => void refund.run()} disabled={busy}>
           {refund.pending ? <span className="spinner" aria-hidden="true" /> : <RefundIcon />}

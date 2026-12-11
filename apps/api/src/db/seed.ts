@@ -1,6 +1,5 @@
 /**
- * Seeds customers/products from src/db/seed-data/*.json.
- * TODO: replace the sample JSON with the initial data provided by Fena (same shape).
+ * Seeds customers/products from src/db/seed-data/*.json (our own sample data, in the brief's shape).
  * Re-runnable: upserts by id.
  */
 import customers from './seed-data/customers.json' with { type: 'json' };

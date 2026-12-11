@@ -68,7 +68,7 @@ export function ProductPage() {
           <p className="pdp-desc">{product.shortDescription}</p>
 
           {price === undefined || net === undefined ? (
-            // Safety net: priceList fields are optional. The seed data has both prices for every product.
+            // priceList fields are optional: e.g. the Heritage Wall Clock has no EUR price.
             <p className="alert alert-info">Not available in {country.currency}.</p>
           ) : (
             <div className="pdp-price">

@@ -3,14 +3,16 @@
  * Each test follows one decision from the design review (see docs/architecture.md, "Key flows").
  */
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import { pool } from '../src/db/pool.js';
-import { deliverConfirmation } from '../src/modules/notifications/notifications.service.js';
+import type { AddressInfo } from 'node:net';
+import { deliverConfirmation, requeueStuckEmails } from '../src/modules/notifications/notifications.service.js';
 import { expireOrder, expireOverdueOrders } from '../src/modules/orders/orders.service.js';
 import { simulatedRefundCount, type PaymentWebhookEvent } from '../src/modules/payments/payment.provider.js';
 import {
-  enqueueRefund, processRefund, REFUND_RETRY_LIMIT, requeueStuckRefunds, timeOutUnapprovedPayments,
+  enqueueRefund, processRefund, REFUND_RETRY_LIMIT, requeueStuckRefunds, timeOutPaymentOfOrder,
+  timeOutUnapprovedPayments,
 } from '../src/modules/payments/payments.service.js';
 import { signWebhook } from '../src/modules/payments/webhook-signature.js';
 import { app, makeOverdue, oliviaOrder, stockOf, useTestDatabase } from './helpers.js';
@@ -73,7 +75,7 @@ async function paidOrder(): Promise<string> {
   return id;
 }
 
-/** Moves the live attempt's approval window into the past, as if 15 minutes had passed. */
+/** Moves the live attempt's approval window into the past, as if the customer never answered at the bank. */
 async function passApprovalWindow(orderId: string) {
   await pool.query(
     `UPDATE payment_attempts SET approval_expires_at = now() - interval '1 second'
@@ -98,7 +100,8 @@ describe('starting a payment', () => {
     const res = await pay(id);
     expect(res.status).toBe(201);
     expect(res.body.redirectUrl).toContain('/bank/sim_pay_');
-    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'processing', availableActions: [] });
+    // Pay is no longer offered, but the customer can go back to the bank if they left without deciding.
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'processing', availableActions: ['continue_payment'] });
     expect(await count(`SELECT count(*) AS n FROM payment_attempts WHERE order_id = $1`, [id])).toBe(1);
   });
 
@@ -110,6 +113,14 @@ describe('starting a payment', () => {
     const windowMs = new Date(attempt.approvalExpiresAt).getTime() - new Date(attempt.createdAt).getTime();
     expect(windowMs).toBe(config.paymentApprovalWindowSeconds * 1000);
     expect(new Date(attempt.createdAt).getTime()).toBeGreaterThanOrEqual(before - 1000);
+  });
+
+  it('the approval window never runs past the order deadline (Pay clicked near the end of the 10 minutes)', async () => {
+    const id = await createOrder();
+    await pool.query(`UPDATE orders SET expires_at = now() + interval '30 seconds' WHERE id = $1`, [id]);
+    await pay(id);
+    const order = await getOrder(id);
+    expect(order.paymentAttempts[0].approvalExpiresAt).toBe(order.expiresAt);
   });
 
   it('a second Pay returns the same bank link and creates nothing', async () => {
@@ -248,13 +259,24 @@ describe('payment webhook', () => {
 // --- approval window and late payments ------------------------------------------------------
 
 describe('approval window and late payments', () => {
+  it('at the deadline, the expiry job times out a payment still waiting at the bank and expires the order', async () => {
+    const id = await createOrder();
+    await pay(id);
+    await makeOverdue(id);
+    await passApprovalWindow(id); // capped at the deadline, so both pass together
+    expect(await timeOutPaymentOfOrder(id)).toBe(true);
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'expired', status: 'cancelled', availableActions: [] });
+    expect(await stockOf('prd_001')).toBe(4);
+    expect(await timeOutPaymentOfOrder(id)).toBe(false); // a second run (job retried) changes nothing
+  });
+
   it('an order being paid is never expired; if the payment then times out past the deadline, it expires at once', async () => {
     const id = await createOrder();
     await pay(id);
     await makeOverdue(id); // the 10 minutes passed while the customer was at the bank
     expect(await expireOverdueOrders()).toBe(0); // still processing: not touched
 
-    await passApprovalWindow(id); // ...and 15 minutes passed without an answer
+    await passApprovalWindow(id); // ...and the bank window closed without an answer
     expect(await timeOutUnapprovedPayments()).toBe(1);
     expect((await getOrder(id)).paymentStatus).toBe('expired'); // in the same step, no separate expiry needed
     expect(await stockOf('prd_001')).toBe(4);
@@ -281,6 +303,30 @@ describe('approval window and late payments', () => {
     expect(await refundsOf(id)).toEqual([]);
   });
 
+  it('success arriving after the deadline, before the expiry job ran: the order expires and the money is refunded', async () => {
+    const before = await completedCount();
+    const id = await createOrder();
+    await pay(id);
+    await makeOverdue(id); // 10 minutes passed; the order is still 'processing' (no job or sweep yet)
+    await sendWebhook(succeeded(await latestPaymentId(id)));
+
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'expired', status: 'cancelled' });
+    expect(await refundsOf(id)).toMatchObject([{ reason: 'late_payment', status: 'pending' }]);
+    expect(await stockOf('prd_001')).toBe(4);
+    expect(await completedCount()).toBe(before); // never counted as completed
+  });
+
+  it('success after the deadline on an order back in pending (timed-out attempt): expired, refunded', async () => {
+    const id = await createOrder();
+    await pay(id);
+    await passApprovalWindow(id);
+    await timeOutUnapprovedPayments(); // back to pending
+    await makeOverdue(id);
+    await sendWebhook(succeeded(await latestPaymentId(id)));
+    expect((await getOrder(id)).paymentStatus).toBe('expired');
+    expect(await refundsOf(id)).toMatchObject([{ reason: 'late_payment' }]);
+  });
+
   it('late success after the order expired: refunded automatically, the order stays expired', async () => {
     const id = await createOrder();
     await pay(id);
@@ -298,6 +344,43 @@ describe('approval window and late payments', () => {
     expect(await stockOf('prd_001')).toBe(4); // released once by the expiry, not again by the refund
   });
 
+  it('a timed-out attempt that succeeds while a newer one is at the bank pays the order; no "continue" is offered', async () => {
+    const id = await createOrder();
+    await pay(id);
+    const firstPayment = await latestPaymentId(id);
+    await passApprovalWindow(id);
+    await timeOutUnapprovedPayments();
+    await pay(id); // a second attempt is now waiting at the bank
+    const secondPayment = await latestPaymentId(id);
+    await sendWebhook(succeeded(firstPayment)); // the first one's approval arrives late, before the deadline
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'paid', availableActions: ['refund'] });
+
+    // The second one is closed, so the bank refuses it and the customer can't pay twice.
+    const second = await pool.query(`SELECT status, failure_reason FROM payment_attempts WHERE provider_payment_id = $1`,
+      [secondPayment]);
+    expect(second.rows[0]).toMatchObject({ status: 'cancelled', failure_reason: 'order_already_paid' });
+    const decision = await request(app).post(`/api/simulated-bank/payments/${secondPayment}/decision`)
+      .send({ decision: 'approve' });
+    expect(decision.status).toBe(409);
+  });
+
+  it('money for a cancelled attempt (the cancel reached the bank too late) is refunded; the order stays paid', async () => {
+    const id = await createOrder();
+    await pay(id);
+    const firstPayment = await latestPaymentId(id);
+    await passApprovalWindow(id);
+    await timeOutUnapprovedPayments();
+    await pay(id);
+    const secondPayment = await latestPaymentId(id);
+    await sendWebhook(succeeded(firstPayment)); // pays the order, cancels the second
+    await sendWebhook(succeeded(secondPayment)); // the bank took it anyway
+
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'paid', availableActions: ['refund'] });
+    const refunds = await refundsOf(id);
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]).toMatchObject({ reason: 'late_payment' });
+  });
+
   it('late success after a newer attempt paid: the late money is refunded, the order stays paid', async () => {
     const id = await createOrder();
     await pay(id);
@@ -308,7 +391,7 @@ describe('approval window and late payments', () => {
     await sendWebhook(succeeded(await latestPaymentId(id))); // ...and pays
     await sendWebhook(succeeded(firstPayment)); // then the first payment goes through too: paid twice
 
-    expect((await getOrder(id)).paymentStatus).toBe('paid');
+    expect(await getOrder(id)).toMatchObject({ paymentStatus: 'paid', availableActions: ['refund'] });
     const refunds = await refundsOf(id);
     expect(refunds).toHaveLength(1);
     expect(refunds[0]).toMatchObject({ reason: 'late_payment' });
@@ -359,6 +442,16 @@ describe('confirmation email', () => {
     expect(await notificationOf(id)).toMatchObject({ status: 'sent', attempts: 2 });
   });
 
+  it('the sweeper re-queues an email that was tried but whose job is gone (e.g. the worker died mid-send)', async () => {
+    const id = await paidOrder();
+    const n = await notificationOf(id);
+    await pool.query(`DELETE FROM pgboss.job WHERE name = 'send-order-confirmation' AND data->>'notificationId' = $1`, [n.id]);
+    await pool.query(`UPDATE email_notifications SET attempts = 2, created_at = now() - interval '61 minutes' WHERE id = $1`, [n.id]);
+
+    expect(await requeueStuckEmails()).toBe(1);
+    expect(await requeueStuckEmails()).toBe(0); // the job is queued now: nothing new, nothing counted
+  });
+
   it('after the last retry the email is marked failed for follow-up', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const id = await paidOrder();
@@ -367,6 +460,53 @@ describe('confirmation email', () => {
     config.emailFailureRate = 1;
     await deliverConfirmation(n.id); // 9th attempt fails: gives up instead of throwing
     expect((await notificationOf(id)).status).toBe('failed');
+  });
+});
+
+// --- simulated bank --------------------------------------------------------------------------
+
+describe('simulated bank: its rules are checked on the server, not only by the page', () => {
+  // A real HTTP server, so the simulated provider's webhook really reaches the app a second later.
+  let server: ReturnType<typeof app.listen>;
+  const originalUrl = config.publicApiUrl;
+  beforeAll(async () => {
+    server = app.listen(0);
+    await new Promise((resolve) => server.once('listening', resolve));
+    config.publicApiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(async () => {
+    config.publicApiUrl = originalUrl;
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const decide = (providerPaymentId: string, decision: 'approve' | 'decline') =>
+    request(app).post(`/api/simulated-bank/payments/${providerPaymentId}/decision`).send({ decision });
+
+  it('answers a payment request once: Decline then Approve (e.g. a second tab) is refused', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const id = await createOrder();
+    await pay(id);
+    const paymentId = await latestPaymentId(id);
+
+    expect((await decide(paymentId, 'decline')).status).toBe(202);
+    const second = await decide(paymentId, 'approve'); // within the second before the webhook arrives
+    expect(second.status).toBe(409);
+    expect(second.body.error).toBe('payment_closed');
+
+    await new Promise((r) => setTimeout(r, 1500)); // the decline webhook arrives
+    expect((await getOrder(id)).paymentStatus).toBe('pending');
+    expect((await decide(paymentId, 'approve')).status).toBe(409); // still refused afterwards
+  });
+
+  it('refuses a decision after the approval window closed', async () => {
+    const id = await createOrder();
+    await pay(id);
+    await passApprovalWindow(id);
+    expect((await decide(await latestPaymentId(id), 'approve')).status).toBe(409);
+  });
+
+  it('refuses an unknown payment', async () => {
+    expect((await decide('sim_pay_unknown', 'approve')).status).toBe(404);
   });
 });
 

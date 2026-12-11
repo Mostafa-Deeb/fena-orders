@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, type OrderRequest, type Quote } from '../api';
 import { AlertIcon, ArrowLeftIcon, CartIcon, ClockIcon, InfoIcon, LockIcon, TagIcon, TrashIcon } from '../components/icons';
@@ -52,6 +52,14 @@ export function CheckoutPage() {
     const q = await api.quote(request);
     setQuoted({ request: requestJson, quote: q });
   });
+
+  // On phones the review sits below the form, out of sight: bring it into view when a new quote arrives.
+  const reviewRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (quoted && window.matchMedia?.('(max-width: 899px)').matches) {
+      reviewRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    }
+  }, [quoted]);
 
   const place = useAsyncAction(async () => {
     let order;
@@ -193,9 +201,11 @@ export function CheckoutPage() {
 
         <aside className="checkout-side">
           {quote ? (
-            <div className="card summary review">
+            <div className="card summary review" ref={reviewRef}>
               <h2 className="card-title">Review your order</h2>
               <AccountNote quote={quote} />
+              {/* Line amounts are before VAT (unlike the cart's "incl. VAT" prices); VAT is added in the totals. */}
+              <p className="muted small">Items (excl. VAT)</p>
               <ul className="summary-lines">
                 {quote.lines.map((l) => (
                   <li key={l.productId}>

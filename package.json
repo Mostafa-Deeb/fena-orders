@@ -3,7 +3,7 @@
   "private": true,
   "workspaces": ["apps/api", "apps/web"],
   "scripts": {
-    "db:up": "docker compose up -d db",
+    "db:up": "docker compose up -d --wait db",
     "db:down": "docker compose down",
     "db:migrate": "npm run migrate -w apps/api",
     "db:seed": "npm run seed -w apps/api",

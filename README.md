@@ -8,12 +8,13 @@ expire after 10 minutes, without depending on the browser.
 
 ## Run locally
 
-Requirements: Node 22+, Docker.
+Requirements: Node 22.9+, Docker with Compose v2. Ports 3000 (API), 5173 (web) and 5434 (Postgres) must be
+free; if 5173 is taken, set `WEB_URL` in `apps/api/.env` to the port Vite picks, so Pay redirects there.
 
 ```bash
 npm install
 cp apps/api/.env.example apps/api/.env
-npm run db:up          # Postgres on localhost:5434 (+ fena_orders_test DB)
+npm run db:up          # Postgres on localhost:5434 (+ fena_orders_test DB); waits until it is ready
 npm run db:migrate
 npm run db:seed        # customers + products from apps/api/src/db/seed-data
 # re-running db:seed resets stock to the seed values and ignores stock held by existing orders:
@@ -40,8 +41,9 @@ Open http://localhost:5173. The seed data (customers and products) is made up to
 
 - Pay takes you to a simulated bank page: Approve or Decline. The order page updates by itself when the
   webhook arrives.
-- Refunds and confirmation emails are processed by the worker, and the simulation fails about 30% of first
-  attempts on purpose (see `.env`) to show retries, so a refund can take a minute.
+- Refunds and confirmation emails are processed by the worker, and the simulation fails about 30% of
+  attempts on purpose (see `.env`) to show retries, so a refund can take a minute. Each retry is logged in
+  the worker's terminal.
 - The confirmation email is simulated: after a payment, it is printed in the **worker's terminal**
   (`[email] -> olivia@example.com: Order confirmed: £551.02`) with the full order breakdown.
 - **Orders** lists the orders of the email you last placed an order with on this device, unpaid and expired
@@ -59,46 +61,51 @@ Open http://localhost:5173. The seed data (customers and products) is made up to
 | Someone else's coupon | Olivia with Sean's `TECH5` | "Not valid for your account" (the API doesn't reveal which codes exist) |
 | Fractional discount and rounding | James, Desk Lamp, `SAVE12` | €34.99 − €4.37 (12.5%, rounded half up) + 20% VAT = €36.74 |
 | Currency differs from delivery country | Aoife (Ireland, pays GBP) or James (UK, pays EUR) | GBP prices with Irish VAT, or EUR prices with UK VAT; the review explains it if you browsed with another country |
+| Product with no EUR price | Heritage Wall Clock: browse with Deliver to Ireland, or order it as Sean (pays EUR) | "Not available in EUR" in the shop; at review, "Heritage Wall Clock is not available in EUR" |
 | Unknown customer | Any email not in the table | "We could not find a customer with this email address" |
 | Low stock / last item | Rattan Side Table (1 left): order it, then order it again with another customer | The second order is refused until the first expires (stock returns) |
 | Backorder | Noise-Cancelling Headphones or Scented Candle (0 in stock) | Can still be ordered; stock goes below zero |
 | Out of stock | 4K Monitor | "Sold out", can't be added; the API refuses it too |
 | Double click / retry | Click Place order twice quickly | One order (same Idempotency-Key) |
-| Declined payment | Pay, then Decline at the bank | Attempt shown as failed; Pay is offered again |
-| Paying past the 10 minutes | Click Pay near the end of the 10 minutes and wait at the bank | The order is not expired while you're at the bank: you get 15 minutes from the click, counted down on the bank and order pages. After that the bank page refuses, the attempt times out and the order expires |
+| Declined payment | Pay, then Decline at the bank | "Your last payment was declined"; Pay is offered again |
+| Left the bank without deciding | Pay, then "Back to the shop without deciding" | "Continue at your bank" takes you back to the same payment |
+| Paying near the deadline | Click Pay near the end of the 10 minutes and wait at the bank | The bank gives 5 minutes to approve, but never past the order's 10 minutes: the bank page counts down to the deadline, then refuses, and the order expires on time |
 | Expiry | Place an order and don't pay (set `ORDER_PAYMENT_TTL_SECONDS=60` in `apps/api/.env` and restart the API and worker to wait 1 minute instead of 10) | Order becomes Expired by itself, even with the browser closed; stock is released |
 | Refund with retries | Pay, then Request refund | "Refund in progress", then "Refunded" after the worker's retries |
 | Several unpaid orders | Place two orders without paying | Both are kept, each with its own deadline |
 
 Covered by the automated tests rather than by hand: duplicate and badly signed webhooks, a payment that
 succeeds after the order expired (refunded automatically), two customers buying the last item at the same
-moment, Pay racing the expiry job, refunds that time out after the provider refunded, and email retries.
+moment, Pay racing the expiry job, refunds that time out after the provider refunded, email retries, and a
+second bank decision from another tab.
+
+The storefront (search, categories, cart drawer, "Deliver to" country) is there to make the flows easy to
+try; the Orders module itself is the API, the worker, checkout and the order pages.
 
 ## Tests
 
 ```bash
-npm test                 # everything: API tests (need `npm run db:up`) and web tests
+npm test                 # everything: API tests (need only `npm run db:up`; they migrate their own DB) and web tests
 npm test -w apps/api     # API only
 npm test -w apps/web     # web only
 ```
 
 The tests focus on what can lose money, oversell stock or leave an order in the wrong state:
 
-- **Pricing unit tests** (`apps/api/test/pricing.test.ts`): VAT after the discount, rounding half up, category
-  and expired coupons, currencies, merged duplicate lines, stock and quantity limits.
-- **API integration tests against a real Postgres** (`orders.api.test.ts`, `payments.api.test.ts`): the full
-  flows through HTTP, the queue and the database: idempotent order creation, expiry, payments and the signed
-  webhook (duplicates, failures, late payments refunded automatically), the bank approval window, emails
-  and refunds with retries, and listing one customer's orders with cursor pagination.
-- **Deterministic concurrency tests**: two customers buying the last item, and Pay racing the expiry job at
-  the deadline. Instead of hoping requests overlap, a test holds the row lock (or slows the simulated
-  provider) so both orderings are forced. Each one was checked by removing the protection it covers and
-  watching it fail.
-- **Web component tests** (`apps/web/src/**/*.test.tsx`): buttons only from `availableActions`, no double
-  submit, the same Idempotency-Key on retry, error messages, countdowns, the catalogue filters, and which
-  orders a customer can see.
-- **By hand in a real browser** (not automated): the scenarios in "Scenarios to try", on desktop and phone
-  widths. End-to-end browser tests (Playwright) are listed in [production readiness](docs/production-readiness.md).
+- **Pricing unit tests** (`pricing.test.ts`): VAT after the discount, rounding, coupons, currencies, merged
+  lines, stock and quantity limits.
+- **API tests against a real Postgres** (`orders.api.test.ts`, `payments.api.test.ts`): idempotent order
+  creation, expiry, payments and signed webhooks (duplicates, failures, late payments refunded), the bank
+  window, emails and refunds with retries, and the orders list.
+- **Deterministic concurrency tests**: two customers buying the last item, the same order sent twice, and Pay
+  racing the expiry job. A test holds the row lock (or slows the provider) to force both orderings, and each
+  was checked by removing the protection it covers and watching it fail.
+- **Web component tests**: buttons only from `availableActions`, no double submit, the same Idempotency-Key on
+  retry, error messages, countdowns, filters, and which orders a customer can see.
+- **By hand** in a browser, on desktop and phone: the scenarios above. Playwright E2E tests are listed in
+  [production readiness](docs/production-readiness.md).
+
+The API tests reset one shared test database before each test, so run one `npm test` at a time.
 
 ## Project layout
 

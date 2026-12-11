@@ -10,4 +10,3 @@ export class DomainError extends Error {
 }
 
 export const notFound = (what: string) => new DomainError('not_found', `${what} not found`, 404);
-export const notImplemented = (what: string) => new DomainError('not_implemented', `TODO: ${what}`, 501);

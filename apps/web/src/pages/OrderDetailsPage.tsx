@@ -181,9 +181,20 @@ export function OrderDetailsPage() {
 /** One sentence explaining the current status. Words only: what the customer can do comes from availableActions. */
 function StatusMessage({ order, onDeadline }: { order: Order; onDeadline: () => void }) {
   switch (order.paymentStatus) {
-    case 'pending':
+    case 'pending': {
+      // After a decline or a timeout the order is back to 'pending'; say why, so it isn't missed.
+      const last = order.paymentAttempts.at(-1);
+      const lastFailed = last?.status === 'failed' || last?.status === 'timed_out';
       return order.availableActions.includes('pay') ? (
         <div className="status-message">
+          {lastFailed && (
+            <p className="alert alert-error" role="status">
+              <AlertIcon />
+              {last.status === 'failed'
+                ? 'Your last payment was declined. You can try again.'
+                : 'Your last payment was not approved in time. You can try again.'}
+            </p>
+          )}
           <p>
             <strong>Waiting for payment.</strong> Pay with your bank to confirm the order.
           </p>
@@ -195,8 +206,9 @@ function StatusMessage({ order, onDeadline }: { order: Order; onDeadline: () => 
       ) : (
         <p className="status-message muted">The time to pay has passed. Updating…</p>
       );
+    }
     case 'processing': {
-      // The attempt waiting at the bank. Its own deadline replaces the order's 10 minutes (see payments.service).
+      // The attempt waiting at the bank. Its window ends at the order's deadline at the latest (see payments.service).
       const atBank = [...order.paymentAttempts].reverse().find((a) => a.status === 'processing');
       return (
         <div className="status-message">

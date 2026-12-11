@@ -34,7 +34,7 @@ export interface Product {
 // Orders module.
 export type OrderStatus = 'awaiting_payment' | 'confirmed' | 'cancelled' | 'refunded';
 export type PaymentStatus = 'pending' | 'processing' | 'paid' | 'expired' | 'refund_pending' | 'refunded';
-export type PaymentAttemptStatus = 'processing' | 'succeeded' | 'failed' | 'timed_out';
+export type PaymentAttemptStatus = 'processing' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled';
 export type RefundStatus = 'pending' | 'succeeded' | 'failed';
 export type RefundReason = 'customer_request' | 'late_payment';
 

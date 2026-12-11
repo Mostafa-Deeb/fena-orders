@@ -19,7 +19,8 @@ describe('OrderActions: buttons come from availableActions only', () => {
   it.each<[Order['paymentStatus'], OrderAction[], string[]]>([
     ['pending', ['pay'], ['Pay now']],
     ['pending', [], []], // pending but the deadline passed: the API no longer offers pay
-    ['processing', [], []],
+    ['processing', ['continue_payment'], ['Continue at your bank']], // left the bank without deciding
+    ['processing', [], []], // the bank window closed: waiting for the timeout
     ['paid', ['refund'], ['Request refund']],
     ['refund_pending', [], []],
     ['refunded', [], []],

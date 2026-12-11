@@ -1,5 +1,5 @@
 import { pool, type Queryable } from '../../db/pool.js';
-import { getBoss } from '../../queue/boss.js';
+import { getBoss, JOB_TIMEOUT_SECONDS } from '../../queue/boss.js';
 import { Jobs, type SendOrderConfirmationPayload } from '../../queue/jobs.js';
 import { getOrder, type OrderDto } from '../orders/orders.service.js';
 import { sendEmail } from './email.sender.js';
@@ -23,18 +23,28 @@ export async function createConfirmationOutboxRow(db: Queryable, orderId: string
   return rows[0]!.id;
 }
 
-/** Enqueue delivery: 5s, 10s, 20s, ... between attempts. Safe to fail: the sweeper re-enqueues pending rows. */
-export async function enqueueConfirmation(notificationId: string): Promise<void> {
+/**
+ * Enqueue delivery: 5s, 10s, 20s, ... between attempts, with pg-boss's random jitter (all retries done
+ * within about 45 minutes). Safe to fail: the sweeper re-enqueues pending rows. Returns false when a job for
+ * this email is already waiting to start (stately singletonKey), so nothing new was queued.
+ */
+export async function enqueueConfirmation(notificationId: string): Promise<boolean> {
   const boss = await getBoss();
-  await boss.send(Jobs.SendOrderConfirmation, { notificationId } satisfies SendOrderConfirmationPayload, {
+  const jobId = await boss.send(Jobs.SendOrderConfirmation, { notificationId } satisfies SendOrderConfirmationPayload, {
     singletonKey: notificationId,
     retryLimit: EMAIL_RETRY_LIMIT,
     retryDelay: 5,
     retryBackoff: true,
+    expireInSeconds: JOB_TIMEOUT_SECONDS,
   });
+  return jobId !== null;
 }
 
-/** Worker handler. Throwing => pg-boss schedules a retry. Never touches the order: a failed email can't undo a payment. */
+/**
+ * Worker handler. Throwing => pg-boss schedules a retry. Never touches the order: a failed email can't undo a payment.
+ * At-least-once: if the worker dies after the provider accepted the email but before we mark it sent, the
+ * retry sends it again. A real email provider's idempotency key (our notification id) would remove that duplicate.
+ */
 export async function deliverConfirmation(notificationId: string): Promise<void> {
   const { rows } = await pool.query<{ status: string; order_id: string }>(
     `SELECT status, order_id FROM email_notifications WHERE id = $1`,
@@ -65,14 +75,25 @@ export async function deliverConfirmation(notificationId: string): Promise<void>
   }
 }
 
-/** Sweeper: confirmations never attempted (the enqueue after commit failed) are queued again. */
+/**
+ * Sweeper: emails still 'pending' with no job are queued again. Two cases:
+ *  - never attempted after 2 minutes: the enqueue after commit failed;
+ *  - attempted but still pending after 60 minutes (longer than all retries, ~45 minutes at most): pg-boss
+ *    gave up before our counter reached the limit, e.g. a worker died mid-job. Without this the row would stay
+ *    'pending' forever.
+ * Returns how many jobs were actually queued; rows whose job is still in the queue are skipped by pg-boss.
+ */
 export async function requeueStuckEmails(): Promise<number> {
   const { rows } = await pool.query<{ id: string }>(
     `SELECT id FROM email_notifications
-      WHERE status = 'pending' AND attempts = 0 AND created_at < now() - interval '2 minutes' LIMIT 100`,
+      WHERE status = 'pending'
+        AND (   (attempts = 0 AND created_at < now() - interval '2 minutes')
+             OR created_at < now() - interval '60 minutes')
+      LIMIT 100`,
   );
-  for (const { id } of rows) await enqueueConfirmation(id);
-  return rows.length;
+  let queued = 0;
+  for (const { id } of rows) if (await enqueueConfirmation(id)) queued++;
+  return queued;
 }
 
 const money = (minor: number, currency: string) =>

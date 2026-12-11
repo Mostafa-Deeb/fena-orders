@@ -10,26 +10,42 @@ import {
   type ProcessRefundPayload,
   type SendOrderConfirmationPayload,
 } from './queue/jobs.js';
-import { processRefund, requeueStuckRefunds, timeOutUnapprovedPayments } from './modules/payments/payments.service.js';
+import {
+  processRefund,
+  requeueStuckRefunds,
+  timeOutPaymentOfOrder,
+  timeOutUnapprovedPayments,
+} from './modules/payments/payments.service.js';
 import { expireOrder, expireOverdueOrders } from './modules/orders/orders.service.js';
 import { deliverConfirmation, requeueStuckEmails } from './modules/notifications/notifications.service.js';
 
 const boss = await getBoss();
 
-await boss.work<ExpireOrderPayload>(Jobs.ExpireOrder, async ([job]) => {
-  if (!job) return;
-  const expired = await expireOrder(job.data.orderId);
-  if (expired) console.log(`[worker] order ${job.data.orderId} expired`);
+// Up to 50 due orders per fetch: pg-boss polls every 2 seconds, so one job per fetch would expire only
+// 30 orders a minute per worker. Each order is its own transaction; if one throws, the batch is retried,
+// which is safe because expiring an order twice changes nothing.
+await boss.work<ExpireOrderPayload>(Jobs.ExpireOrder, { batchSize: 50 }, async (jobs) => {
+  for (const { data: { orderId } } of jobs) {
+    // Waiting at the bank: its window ends at the deadline too, so time it out, which expires the order.
+    const expired = (await timeOutPaymentOfOrder(orderId)) || (await expireOrder(orderId));
+    if (expired) console.log(`[worker] order ${orderId} expired`);
+  }
 });
 
 await boss.work<SendOrderConfirmationPayload>(Jobs.SendOrderConfirmation, async ([job]) => {
   if (!job) return;
-  await deliverConfirmation(job.data.notificationId); // throws => retried with backoff
+  await deliverConfirmation(job.data.notificationId).catch((err) => {
+    console.warn(`[email] confirmation ${job.data.notificationId} failed, will retry: ${(err as Error).message}`);
+    throw err; // => retried with backoff
+  });
 });
 
 await boss.work<ProcessRefundPayload>(Jobs.ProcessRefund, async ([job]) => {
   if (!job) return;
-  await processRefund(job.data.refundId); // throws => retried with backoff
+  await processRefund(job.data.refundId).catch((err) => {
+    console.warn(`[refunds] refund ${job.data.refundId} failed, will retry: ${(err as Error).message}`);
+    throw err; // => retried with backoff
+  });
 });
 
 // Safety net, every minute: covers lost delayed jobs and outbox rows that were never enqueued

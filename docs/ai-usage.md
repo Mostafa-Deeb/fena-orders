@@ -2,117 +2,113 @@
 
 ## Tools
 
-**Claude Code** (in VS Code) for requirements analysis, research, implementation, review and testing.
+**Claude Code** (in VS Code), for analysing the brief, research, code and tests, reviews, and running the app.
 
-## How I used it
+## How I worked with it
 
-I used AI as a pair engineer, not an autopilot. I made the business and design decisions, reviewed every
-change before keeping it, and checked the results with tests and by running the app in a browser.
-
-| Stage | How AI helped | What stayed with me |
-|---|---|---|
-| Requirements | Listed missing or unclear rules with options | Choosing the assumptions ([decisions.md](decisions.md)) |
-| Research | Open banking behaviour, how e-commerce platforms handle currencies and availability | Deciding what to build and what to document |
-| Implementation | Drafted modules, tests and the UI from my plans | Reviewing, challenging and refining each part |
-| Review | Looked for race conditions, edge cases and its own mistakes | Deciding which findings mattered and how to fix them |
+I used it as a fast pair engineer that I supervised. It drafted most of the code and tests from plans I agreed
+to. I made the product and design calls, questioned its suggestions, reviewed the code file by file, and tried
+every flow in the browser. When it found a bug, I asked for a failing test first, so the fix is proven.
 
 ## Examples
 
-Quoted prompts are my own messages, lightly edited for typos and grammar.
+Quoted prompts are my own messages, lightly edited for typos.
 
-### 1. Requirements: finding the gaps, and correcting an assumption
+### 1. Planning the whole app before writing code
 
-I asked Claude Code to analyse the brief before writing any code. It listed the gaps, each with a suggested
-assumption: VAT before or after the discount, coupon reuse, when stock is reserved, refunds, email retries.
+Before any code, I had Claude turn the brief into a plan I could review: what the assessment is really testing,
+the missing requirements (each with an assumption for me to decide), the order state machine, and a build order
+with the risky backend first. We then drew the production architecture and went through the database tables
+together. I questioned parts of it, such as how coupons that apply to the whole shop should work, before
+anything was built. Coding started only after that, one module at a time, and each payment function was
+designed and challenged before it was written (example 3).
 
-One suggestion I changed: it read *"existing customers and products are provided as initial data"* as a
-missing attachment and drafted a message asking for the file. I asked: "Are you sure they meant they will
-send us a file? Couldn't 'initial data' mean seed data that we create ourselves?" Section 8.2 asks for setup
-instructions "including any required dependencies and initial data", which points to the data being mine
-to provide. I built seed data designed around the edge cases, and the README turns them into
-"Scenarios to try" for the reviewer.
+### 2. Payments work like open banking, not like a card charge
 
-### 2. Payment design: webhooks, not direct charges
+The first architecture had the API charging the customer directly. I pushed back: "In the real world, payments
+are confirmed by webhooks from the provider. It won't charge the customer directly; you wait for a webhook. So
+how will it work?" Now the API creates the payment and returns a bank redirect, the customer approves at the
+bank, and a signed webhook confirms it. I also asked what happens if the bank takes days to send the money,
+which became the settlement and reconciliation section in production readiness.
 
-The first architecture draft had the API charging the customer directly.
+### 3. Design review, one payment function at a time
 
-**My prompt:** "In the real world, payments are confirmed through webhooks from the provider. It won't charge
-the customer directly; you wait for a webhook. So how will it work?"
+Before the payment code, I set what each function must handle:
+- "Handle the user clicking Pay more than once, and the order expiring while they're paying." A second Pay
+  returns the same bank link; a click after the deadline expires the order on the spot.
+- "Handle duplicate events and late success webhooks." Each event is stored once; money arriving after the
+  order expired is refunded automatically.
+- "Handle refund failures with retries, and refunding twice." Claude added the case the database can't catch:
+  the provider refunds, then the worker crashes before saving. Our refund id is now the provider's idempotency
+  key, and the simulated provider "loses responses" so the case is tested.
 
-**Result:** Payments now follow open banking: the API only creates the payment and returns a bank redirect,
-the customer approves at the bank, and a signed webhook confirms the result. Starting a payment stays in the
-API (the customer is waiting for the link); refunds moved to a worker with retries. The local simulation
-follows the same flow: a simulated bank page and a provider that sends real signed webhooks.
+### 4. Reviewing the code it wrote
 
-### 3. Design review before writing the payment code
+Reading the pricing module, I noticed `mergeLines` looped twice: "Can't it be done in one loop?" It now is.
+Claude flagged that a huge order could overflow the INTEGER money columns, so I asked it to cap order lines,
+check quantities after merging duplicates, and move totals to BIGINT, with tests. It also flagged NUMERIC
+coupon percentages arriving as strings; we checked, the parser already handled it, so we added tests instead of
+changing working code.
 
-I went through the planned payment functions one by one and challenged each.
+### 5. Bugs the AI found, including in its own code
 
-- **"Handle the user clicking Pay more than once, and the order expiring while they're paying."** The order
-  itself became the idempotency key: a second Pay returns the same bank link, and a click after the
-  deadline expires the order on the spot.
-- **"Handle duplicate events and late success webhooks."** Duplicates were covered; I decided to build late
-  successes: money arriving after the order expired, or after another attempt paid, is refunded automatically.
-- **"Handle refund failures, with retries, and refunding twice."** The AI found the one case our database
-  can't catch: the provider refunds, then the worker crashes before saving. Our refund id is now sent as an
-  idempotency key, and the simulated provider "loses responses" so the case is tested.
+- Claude noticed its own earlier code could queue duplicate jobs: pg-boss's `singletonKey` does nothing on the
+  default queue policy. The test showed three jobs, then one after switching to the `stately` policy.
+- "Find race conditions between payment and expiry." None could lose money, thanks to conditional updates. I
+  asked for a deterministic test of Pay racing the expiry job: it holds a row lock to force both orderings, and
+  removing either protection makes it fail.
+- "Before commit, study any edge cases or race conditions." Four found and fixed with tests: malformed JSON
+  gave a server error; a reused Idempotency-Key with a different cart returned the first order; a price change
+  after review went unnoticed; and a 100% coupon created an order that could never be paid.
 
-### 4. Implementation review: pricing and money columns
+### 6. Product decisions it couldn't make for me
 
-Reviewing the pricing module and the schema, we found that a very large order could overflow the INTEGER
-money columns, and that `mergeLines` looped twice.
+- **Prices before we know the customer.** Claude suggested showing both currencies or asking for the email
+  first. I wanted visitors to browse freely, so the shop has a "Deliver to" country with VAT-inclusive prices,
+  like UK and EU shops. When I noticed an account's country and currency can differ, I kept browsing prices as
+  an estimate rather than overcomplicate it; the review shows the exact amount.
+- **Where "unavailable" comes from.** Claude assumed a product could be unavailable in a currency. I asked:
+  "Who said a product won't be available in euros or pounds?" Real shops decide availability by the warehouse
+  serving a country; research confirmed Shopify, BigCommerce and WooCommerce work per country. I kept the code
+  to the brief and made it a question for the Product Manager.
+- **Who sees which orders.** "In 7.1, an order can't be created for an unknown email, so the customer already
+  exists, almost like being signed in." The API requires the email, and the browser remembers it when an order
+  is placed, not paid, so expired orders stay visible.
 
-**My prompts:** "Cap the number of order lines in the request schema, and check the max quantity per product
-after merging duplicates, so a huge order gets a clear 422 instead of a database overflow. Add a test."
-Then: "Change the money columns on orders and order_items to BIGINT." And: "mergeLines loops to group by
-product and then maps again to build the objects. Can't it be done in one loop?"
+### 7. Questioning an edge case the AI called acceptable
 
-**Result:** Order lines and quantities are capped (checked after merging, so two lines of 600 can't pass a
-limit of 1000), totals are BIGINT (still exact in JavaScript, with a test for a total in the trillions), and
-`mergeLines` is a single loop. The AI had also flagged NUMERIC coupon percentages as a coming bug (Postgres
-returns them as strings); checking the code showed the parser already handled it, so we added tests to keep
-it that way rather than "fixing" working code.
+While checking the final changes, Claude reported an edge case it considered acceptable: an older payment
+approved late could pay the order while a newer one was still open at the bank, so the customer could be
+charged twice and then refunded. I asked it to walk me through it step by step, then decided to close it: when
+one payment pays the order, any other open payment is now cancelled and the bank refuses it. The test was
+checked by removing the fix and watching it fail.
 
-### 5. Review: race conditions, and a bug in the AI's own code
+### 8. A fresh session to review the work
 
-**My prompt:** "Find race conditions between payment and expiry."
-
-**Result:** No race could lose money: both sides change the order only through conditional updates, and locks
-are always taken in the same order. Two smaller findings: an order could show "pending" for a minute after a
-late failed payment (now expired in the same transaction), and the Pay-versus-expiry race had no test. I
-asked for a deterministic one: it forces both orderings with a held row lock or a slowed provider, and
-removing either side's protection makes it fail.
-
-While building refunds, the AI also flagged a bug in its own earlier code: pg-boss's `singletonKey` does
-nothing on the default queue policy, so duplicate jobs were possible. My prompt: "Switch the email and refund
-queues to a policy that enforces it, and add a test that enqueuing the same refund twice creates one job."
-The test failed first (three jobs), then passed with the `stately` policy.
-
-### 6. Product decisions in the UI
-
-- **Prices before we know the customer.** Currency belongs to the customer, who is only known at checkout.
-  The AI suggested showing both prices or asking for the email first. I wanted visitors to browse without an
-  email, and settled on a "Deliver to" country with prices including that country's VAT, as real UK and EU
-  shops show them.
-- **Where does "unavailable" come from?** I asked who said a product could be unavailable in a currency:
-  nobody had; the brief only marks prices optional. I pointed out that real shops decide availability by the
-  warehouse serving a country, and asked for research. Shopify, BigCommerce and WooCommerce all decide it per
-  country and convert missing prices. I kept the code simple and made it a question for the Product Manager.
-- **Who sees which orders.** "In 7.1, an order can't be created for an unknown email, so the customer must
-  already exist, almost like being logged in." No one should see other people's orders: the API requires the
-  email, and the browser remembers it when an order is placed, so unpaid and expired orders stay visible.
-  Real verification (a sign-in link) is documented for production.
+The session that built the app knew every decision behind it, so it wasn't a neutral reviewer of its own work.
+On the last day I opened a new session with no history and asked it to review the app against the brief: "Read
+the assignment, then review the orders app against it: see if something is missing, if we are overcomplicating
+something, if there is a race condition or an edge case we don't handle. Divide it into sub-agents to make it
+faster." With fresh context, it found two real bugs, each reproduced with a test before the fix: a repeated
+request for the last item got "out of stock" instead of its own order, and the bank's "answer once" rule was
+enforced only by the page's buttons. It also questioned one of my decisions instead of taking it as given: 7.2
+says unpaid orders *must* expire at 10 minutes, while I let an order at the bank stay open longer. The brief's
+wording wins, so the bank window now ends at the order's deadline. I then had the original session check the
+new session's fixes the same way: it confirmed them, and caught a wrong sentence in the docs and a build file
+about to be committed.
 
 ## How I verified the AI's work
 
-- Automated tests on a real Postgres database, not mocks, for every order and payment flow, plus web
-  component tests.
-- For the most important tests, I had the protection removed on purpose to confirm the test fails without it.
-- Ran every README scenario against the running API, and walked through the app in a browser on desktop and
-  phone widths. These runs caught real issues: a blank page in newer Chrome, a cart drawer left open after
-  navigating, and layout problems on phones.
-- Ran the payment deadlines live with shortened timers, to confirm the 10-minute and 15-minute rules end to
-  end.
-- Rejected suggestions when they added more than they were worth: a payment-based access token for the orders
-  API (custom authentication the brief puts out of scope), and remembering order ids per device (too complex
-  once several customers share a browser).
+- Tests on a real Postgres database, not mocks, for every order and payment flow, plus UI component tests.
+- For the key tests, the protection was removed on purpose to check the test fails.
+- I walked through every README scenario in a browser, on desktop and phone. That caught a blank page in
+  newer Chrome, a cart drawer left open after navigating, and phone layout bugs.
+- I ran the deadlines live with short timers, which showed the customer couldn't see the bank's deadline;
+  both pages now count it down.
+
+## Suggestions I rejected
+
+- An access token for the orders API: custom authentication the brief puts out of scope.
+- Remembering order ids per device: too complex once several customers share a browser.
+- Hiding Pay in the last 30 seconds: the bank owns the approval window, and a last-second payment is already
+  refunded automatically.

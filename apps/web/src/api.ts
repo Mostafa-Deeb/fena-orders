@@ -76,7 +76,8 @@ export interface Quote {
 }
 
 export type PaymentStatus = 'pending' | 'processing' | 'paid' | 'expired' | 'refund_pending' | 'refunded';
-export type OrderAction = 'pay' | 'refund';
+/** pay: start a payment. continue_payment: back to the bank for the payment already started. */
+export type OrderAction = 'pay' | 'continue_payment' | 'refund';
 
 export interface Order {
   id: string;

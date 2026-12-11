@@ -26,7 +26,7 @@ Dashed boxes are added only when load requires them (see [production-readiness.m
 
 ## Data model
 
-Full schema: [001_init.sql](../apps/api/src/db/migrations/001_init.sql). Only the key columns are shown.
+Full schema: [migrations](../apps/api/src/db/migrations/). Only the key columns are shown.
 `customers`, `discount_coupons` and `products` are the provided data. The rest belongs to the Orders module.
 
 ```mermaid
@@ -71,6 +71,7 @@ erDiagram
     int vat_rate_bps
     bigint vat_minor
     bigint total_minor
+    text status "awaiting_payment, confirmed, cancelled, refunded"
     text payment_status
     text idempotency_key UK
     timestamptz expires_at
@@ -87,7 +88,7 @@ erDiagram
     uuid id PK
     uuid order_id FK
     text provider_payment_id UK
-    text status
+    text status "processing, succeeded, failed, timed_out, cancelled"
     text redirect_url "returned again on a second click"
     timestamptz approval_expires_at
   }
@@ -118,13 +119,18 @@ names, prices and coupon they were created with, so later catalogue changes don'
 ```mermaid
 stateDiagram-v2
   [*] --> pending: order created
+  [*] --> paid: total is 0 (100% coupon)
   pending --> processing: start payment
   processing --> paid: webhook succeeded
   processing --> pending: failed or timed out
+  processing --> expired: failed, timed out or succeeded after the 10 min (refunded)
   pending --> expired: 10 min passed
   paid --> refund_pending: refund requested
   refund_pending --> refunded: provider refund succeeded
 ```
+
+The order's own `status` follows the payment status: `awaiting_payment` (pending, processing), `confirmed`
+(paid, refund_pending), `cancelled` (expired) and `refunded`.
 
 ## Key flows
 
@@ -137,29 +143,34 @@ provider sends a **signed webhook** with the result. The API checks the signatur
 already seen, and in one transaction marks the order paid and writes an email outbox row. The browser
 shows "Processing" and polls the order until the status changes.
 
-**Expiry.** Only `pending` orders expire, never `processing` ones, so we don't cancel an order the customer
-is paying for. A payment that isn't approved within 15 minutes times out and the order goes back to
-`pending`, or expires at once if its 10 minutes have already passed. The expiry job and the payment use
-opposite conditions on the same row, so a race has exactly one winner. The sweeper catches lost jobs, so expiry never depends on the browser.
+**Expiry.** An unpaid order expires at its 10-minute deadline. The bank approval window (5 minutes) never
+runs past that deadline, so at the deadline the expiry job times out a payment still open at the bank and
+expires the order in the same transaction. A payment that fails or times out earlier returns the order to
+`pending`. The expiry job and Pay use opposite conditions on the same row, so a race has exactly one winner.
+The sweeper catches lost jobs, so expiry never depends on the browser.
 
 **Confirmation email.** Written to the outbox in the same transaction as the payment, sent later by a
-worker with retries. It can't delay or undo the payment, and it can't be lost.
+worker with retries. It can't delay or undo the payment, and it isn't lost: after all retries it is marked
+failed for follow-up. Delivery is at-least-once.
 
 **Refund.** The API sets `refund_pending` and enqueues a job, then replies immediately. A worker calls the
 provider and retries on failure. When it succeeds the order becomes `refunded` and the items are restocked.
 
-**Late payment.** If the bank's success arrives after we gave up on the payment, and the order is still
-`pending`, it is accepted as paid. If the order has expired, or was already paid by a newer attempt, that
-money is refunded automatically through the same refund worker, and the order doesn't change.
+**Late payment.** A success pays the order only if it arrives before the 10-minute deadline, even for an
+attempt we had already timed out (the order is back in `pending`). After the deadline, the order expires
+(if the expiry job hasn't done it yet) and the money is refunded automatically through the same refund
+worker. When a payment pays the order, any other payment still open at the bank is cancelled, so the
+customer can't pay twice; money that still arrives for it is refunded the same way.
 
 ## Local vs production
 
 | | Local (this repo) | Production |
 |---|---|---|
-| API and workers | One of each (`npm run dev:api`, `npm run dev:worker`) | Separate deployments, N instances each, autoscaled |
-| Database | Postgres in Docker, data kept in a named volume | Managed Postgres (e.g. RDS) with backups |
-| Queue and scheduler | pg-boss in Postgres, **implemented** | pg-boss is fine at moderate load; SQS or RabbitMQ if it grows |
+| API and workers | **Implemented**: one of each (`npm run dev:api`, `npm run dev:worker`), stateless | Separate deployments, N instances each, autoscaled |
+| Database | **Implemented**: Postgres in Docker, data kept in a named volume | Managed Postgres (e.g. RDS) with backups, PgBouncer, a read replica if needed |
+| Queue and scheduler | **Implemented**: pg-boss in Postgres | pg-boss is fine at moderate load; SQS or RabbitMQ if it grows |
 | Payment provider + bank | **Simulated**: a "simulated bank" page and a fake provider that sends real signed webhooks to our endpoint | Real open banking provider |
-| Email provider | **Simulated**: logs to the console, fails randomly to show retries | SES, SendGrid or Postmark |
-| Load balancer, CDN | Not used (Vite dev server, single API) | Needed |
-| Auth | Out of scope (email identifies the customer) | **Needed** before production |
+| Email provider | **Simulated**: logs to the worker's console, fails randomly to show retries | SES, SendGrid or Postmark |
+| Load balancer, CDN | **Not built** (Vite dev server, single API) | Needed |
+| Auth | **Not built**, out of scope (email identifies the customer) | Needed before production |
+| Logs, metrics, alerts, rate limiting, secrets | **Not built** (console logs, `.env`) | Needed: structured logs, metrics and alerts on failed emails/refunds, WAF and rate limits, a secrets manager |

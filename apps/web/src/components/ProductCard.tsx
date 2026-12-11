@@ -44,7 +44,7 @@ export function ProductCard({ product }: { product: Product }) {
         <p className="product-card-desc">{product.shortDescription}</p>
         <div className="product-card-foot">
           {price === undefined ? (
-            // Safety net: priceList fields are optional. The seed data has both prices for every product.
+            // priceList fields are optional: e.g. the Heritage Wall Clock has no EUR price.
             <span className="muted small">Not available in {country.currency}</span>
           ) : (
             <span className="product-card-price">{formatMoney(price, country.currency)}</span>

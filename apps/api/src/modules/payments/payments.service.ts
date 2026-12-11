@@ -9,7 +9,7 @@ import { config } from '../../config.js';
 import { pool, withTransaction, type Queryable } from '../../db/pool.js';
 import { DomainError, notFound } from '../../domain/errors.js';
 import type { PaymentAttemptStatus, PaymentStatus, RefundReason } from '../../domain/types.js';
-import { getBoss } from '../../queue/boss.js';
+import { getBoss, JOB_TIMEOUT_SECONDS } from '../../queue/boss.js';
 import { Jobs, type ProcessRefundPayload } from '../../queue/jobs.js';
 import { createConfirmationOutboxRow, enqueueConfirmation } from '../notifications/notifications.service.js';
 import { expireOrder, expireOrderInTransaction, restockOrderItems } from '../orders/orders.service.js';
@@ -48,9 +48,12 @@ export async function startPayment(orderId: string): Promise<{ redirectUrl: stri
       [orderId],
     );
     if (rowCount === 0) return false;
+    // The bank approval window ends at the order's deadline at the latest, so an unpaid order is never
+    // still open after its 10 minutes (brief 7.2), whether or not Pay was clicked.
     await db.query(
       `INSERT INTO payment_attempts (order_id, provider_payment_id, redirect_url, amount_minor, approval_expires_at)
-       VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))`,
+       SELECT $1, $2, $3, $4, LEAST(now() + make_interval(secs => $5), o.expires_at)
+         FROM orders o WHERE o.id = $1`,
       [orderId, payment.providerPaymentId, payment.redirectUrl, order.totalMinor, config.paymentApprovalWindowSeconds],
     );
     return true;
@@ -103,8 +106,9 @@ async function answerExistingState(orderId: string, order: PaymentState) {
  * Everything happens in ONE transaction, so recording the event and applying it succeed or fail together:
  * if we crash halfway, both roll back, we don't reply 200, and the provider resends.
  *
- * Success rule: the first money to arrive pays the order, whether or not it is late. Any other money (the
- * order expired, or was already paid by another attempt) is refunded automatically.
+ * Success rule: the first money to arrive BEFORE the order's 10-minute deadline pays the order. Any other
+ * money (it arrived after the deadline, or the order was already paid by another attempt) is refunded
+ * automatically, and an order past its deadline expires right here if the expiry job hasn't run yet.
  */
 export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<void> {
   const after = await withTransaction(async (db): Promise<{ notificationId?: string; refundId?: string }> => {
@@ -117,12 +121,16 @@ export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<
     );
     if (rowCount === 0) return {}; // already handled; the route still replies 200
 
-    // Lock the attempt first (see the lock order at the top), so the sweeper can't time it out meanwhile.
-    const { rows } = await db.query<{ id: string; order_id: string; status: PaymentAttemptStatus }>(
-      `SELECT id, order_id, status FROM payment_attempts WHERE provider_payment_id = $1 FOR UPDATE`,
+    // Lock the order's attempts first (see the lock order at the top), all of them and always in id order:
+    // the sweeper can't time this one out meanwhile, and paying the order can cancel another one below
+    // without two webhooks for the same order deadlocking.
+    const { rows } = await db.query<{ id: string; order_id: string; status: PaymentAttemptStatus; provider_payment_id: string }>(
+      `SELECT id, order_id, status, provider_payment_id FROM payment_attempts
+        WHERE order_id = (SELECT order_id FROM payment_attempts WHERE provider_payment_id = $1)
+        ORDER BY id FOR UPDATE`,
       [event.data.providerPaymentId],
     );
-    const attempt = rows[0];
+    const attempt = rows.find((a) => a.provider_payment_id === event.data.providerPaymentId);
     if (!attempt) {
       console.error(`[payments] webhook for unknown payment ${event.data.providerPaymentId}`); // production: alert
       return {};
@@ -140,20 +148,32 @@ export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<
     }
 
     // payment.succeeded
-    if (attempt.status !== 'processing' && attempt.status !== 'timed_out') {
+    // Money can still arrive for an attempt we timed out or cancelled (the provider's cancel came too late):
+    // it is handled like any other success below, so it is refunded if it can't pay the order.
+    if (attempt.status === 'succeeded' || attempt.status === 'failed') {
       console.warn(`[payments] success for attempt ${attempt.id} that is already ${attempt.status}; ignored`);
       return {};
     }
     await db.query(`UPDATE payment_attempts SET status = 'succeeded', updated_at = now() WHERE id = $1`, [attempt.id]);
 
+    // Brief 7.2: an order unpaid 10 minutes after creation must be expired. So money that arrives after the
+    // deadline never pays the order, even if the expiry job hasn't run yet.
     const paid = await db.query<{ customer_id: string }>(
       `UPDATE orders SET payment_status = 'paid', status = 'confirmed', paid_at = now(), paid_attempt_id = $2,
                          updated_at = now()
-        WHERE id = $1 AND payment_status IN ('pending', 'processing')
+        WHERE id = $1 AND payment_status IN ('pending', 'processing') AND expires_at > now()
         RETURNING customer_id`,
       [attempt.order_id, attempt.id],
     );
     if (paid.rows[0]) {
+      // Another payment may still be open at the bank (e.g. this one was timed out, then approved late, after
+      // the customer clicked Pay again). Close it, so the bank refuses it and the customer can't pay twice.
+      // Production: also cancel it at the provider after commit.
+      await db.query(
+        `UPDATE payment_attempts SET status = 'cancelled', failure_reason = 'order_already_paid', updated_at = now()
+          WHERE order_id = $1 AND status = 'processing' AND id <> $2`,
+        [attempt.order_id, attempt.id],
+      );
       // Counted exactly once: in the same transaction as the status change, and only if it happened.
       await db.query(
         `UPDATE customers SET completed_orders_count = completed_orders_count + 1 WHERE id = $1`,
@@ -162,7 +182,10 @@ export async function handlePaymentWebhook(event: PaymentWebhookEvent): Promise<
       return { notificationId: await createConfirmationOutboxRow(db, attempt.order_id) };
     }
 
-    // The order is expired or already paid: this money can't be used, so it goes back automatically.
+    // Too late, or already paid: this money can't be used, so it goes back automatically. If the order is
+    // past its deadline and not expired yet, it expires now (stock released, abandoned +1), in this transaction.
+    await endUnsuccessfulPayment(db, attempt.order_id);
+    await expireOrderInTransaction(db, attempt.order_id);
     return { refundId: await createRefund(db, attempt.order_id, attempt.id, 'late_payment') };
   });
 
@@ -190,11 +213,11 @@ async function endUnsuccessfulPayment(db: Queryable, orderId: string): Promise<v
 /**
  * Sweeper (worker, every minute): the customer never approved at the bank within the window.
  * The attempt times out and the order goes back to 'pending', or expires at once if its 10 minutes have
- * also passed. So clicking Pay always gives the customer 15 minutes from the click, even past the
- * 10-minute deadline.
+ * also passed. The window never runs past the order's deadline (see startPayment), and the expiry job
+ * calls timeOutPaymentOfOrder at the deadline, so an order being paid still expires on time.
  *
  * Production: before timing out, ask the provider for the payment's status (GET payment). A customer who
- * approved at 14:59 but whose webhook was delayed would then be paid, not refunded. Here the simulated
+ * approved at 9:59 but whose webhook was delayed would then be paid, not refunded. Here the simulated
  * provider sends webhooks instantly, and a late success is refunded automatically, so no money is lost.
  */
 export async function timeOutUnapprovedPayments(): Promise<number> {
@@ -203,23 +226,56 @@ export async function timeOutUnapprovedPayments(): Promise<number> {
       ORDER BY approval_expires_at LIMIT 500`,
   );
   let count = 0;
-  for (const { id } of rows) {
-    // One transaction per attempt: attempt, order (and stock, if it expires) change together.
-    // Locks the attempt, then the order, then products (the lock order above).
-    const timedOut = await withTransaction(async (db) => {
-      const { rows: ended } = await db.query<{ order_id: string }>(
-        `UPDATE payment_attempts SET status = 'timed_out', updated_at = now()
-          WHERE id = $1 AND status = 'processing' AND approval_expires_at <= now()
-          RETURNING order_id`,
-        [id],
-      );
-      if (!ended[0]) return false; // the webhook got there first
-      await endUnsuccessfulPayment(db, ended[0].order_id);
-      return true;
-    });
-    if (timedOut) count++;
-  }
+  for (const { id } of rows) if (await timeOutAttempt(id)) count++;
   return count;
+}
+
+/**
+ * Expiry job, at the order's deadline: if the order is waiting at the bank and the approval window has
+ * closed, time the attempt out now (which expires the order) instead of waiting for the next sweep.
+ */
+export async function timeOutPaymentOfOrder(orderId: string): Promise<boolean> {
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT id FROM payment_attempts WHERE order_id = $1 AND status = 'processing' AND approval_expires_at <= now()`,
+    [orderId],
+  );
+  return rows[0] ? timeOutAttempt(rows[0].id) : false;
+}
+
+/**
+ * One transaction per attempt: attempt, order (and stock, if it expires) change together.
+ * Locks the attempt, then the order, then products (the lock order above).
+ */
+function timeOutAttempt(attemptId: string): Promise<boolean> {
+  return withTransaction(async (db) => {
+    const { rows: ended } = await db.query<{ order_id: string }>(
+      `UPDATE payment_attempts SET status = 'timed_out', updated_at = now()
+        WHERE id = $1 AND status = 'processing' AND approval_expires_at <= now()
+        RETURNING order_id`,
+      [attemptId],
+    );
+    if (!ended[0]) return false; // the webhook got there first
+    await endUnsuccessfulPayment(db, ended[0].order_id);
+    return true;
+  });
+}
+
+/**
+ * LOCAL SIMULATION: the bank's own rules, checked on the server (not only by the bank page's buttons).
+ * A bank only answers a payment request that is still open: not answered yet and inside its window.
+ * The webhook arrives about a second after the decision, so a second click in that second is caught by
+ * the simulated provider itself (see simulateBankDecision).
+ */
+export async function assertBankCanDecide(providerPaymentId: string): Promise<void> {
+  const { rows } = await pool.query<{ open: boolean }>(
+    `SELECT status = 'processing' AND approval_expires_at > now() AS open
+       FROM payment_attempts WHERE provider_payment_id = $1`,
+    [providerPaymentId],
+  );
+  if (!rows[0]) throw notFound('Payment');
+  if (!rows[0].open) {
+    throw new DomainError('payment_closed', 'This payment request has expired or was already answered', 409);
+  }
 }
 
 // --- refunds --------------------------------------------------------------------------------
@@ -269,14 +325,16 @@ async function createRefund(db: Queryable, orderId: string, attemptId: string, r
 }
 
 /** Queues the refund job: about 10s, 20s, 40s, 80s, 160s between retries (~5 minutes in total). */
-export async function enqueueRefund(refundId: string): Promise<void> {
+export async function enqueueRefund(refundId: string): Promise<boolean> {
   const boss = await getBoss();
-  await boss.send(Jobs.ProcessRefund, { refundId } satisfies ProcessRefundPayload, {
+  const jobId = await boss.send(Jobs.ProcessRefund, { refundId } satisfies ProcessRefundPayload, {
     singletonKey: refundId,
     retryLimit: REFUND_RETRY_LIMIT,
     retryDelay: 10,
     retryBackoff: true,
+    expireInSeconds: JOB_TIMEOUT_SECONDS,
   });
+  return jobId !== null;
 }
 
 /**
@@ -340,16 +398,21 @@ export async function processRefund(refundId: string): Promise<void> {
 }
 
 /**
- * Sweeper: refunds still 'pending' with no job (e.g. the enqueue after commit failed) are queued again.
- * Only never-attempted ones: a refund with attempts > 0 already has a job waiting to retry.
+ * Sweeper: refunds still 'pending' with no job are queued again, in the same two cases as emails
+ * (see requeueStuckEmails): never attempted after 2 minutes, or still pending after 30 minutes, longer
+ * than all retries (5 to 10 minutes with jitter). Returns how many jobs were actually queued.
  */
 export async function requeueStuckRefunds(): Promise<number> {
   const { rows } = await pool.query<{ id: string }>(
     `SELECT id FROM refunds
-      WHERE status = 'pending' AND attempts = 0 AND created_at < now() - interval '2 minutes' LIMIT 100`,
+      WHERE status = 'pending'
+        AND (   (attempts = 0 AND created_at < now() - interval '2 minutes')
+             OR created_at < now() - interval '30 minutes')
+      LIMIT 100`,
   );
-  for (const { id } of rows) await enqueueRefund(id);
-  return rows.length;
+  let queued = 0;
+  for (const { id } of rows) if (await enqueueRefund(id)) queued++;
+  return queued;
 }
 
 function logEnqueueError(err: unknown) {

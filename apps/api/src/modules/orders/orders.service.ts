@@ -5,7 +5,7 @@
  */
 import { z } from 'zod';
 import { config } from '../../config.js';
-import { isUniqueViolation, pool, withTransaction, type Queryable } from '../../db/pool.js';
+import { pool, withTransaction, type Queryable } from '../../db/pool.js';
 import { DomainError, notFound } from '../../domain/errors.js';
 import { quoteOrder } from '../../domain/pricing.js';
 import type { Customer, OrderQuote } from '../../domain/types.js';
@@ -100,8 +100,11 @@ export async function createOrder(
       return { id };
     });
   } catch (err) {
-    // Two requests with the same key raced past the check above: the database let only one insert win.
-    if (idempotencyKey && isUniqueViolation(err, 'orders_idempotency_key_key')) {
+    // Two requests with the same key raced past the check above. Either the database let only one insert
+    // win (unique violation), or the second waited on the product locks and then failed for another
+    // reason, e.g. the first took the last item (insufficient_stock). Either way, if the first request
+    // created the order, this is a repeat of it: return that order, not the error.
+    if (idempotencyKey) {
       const existing = await findByIdempotencyKey(idempotencyKey, body);
       if (existing) return { order: existing, created: false };
     }
@@ -148,10 +151,9 @@ function isSameRequest(order: OrderDto, body: CreateOrderBody): boolean {
 
 export async function scheduleExpiry(orderId: string, ttlSeconds: number) {
   const boss = await getBoss();
-  await boss.send(Jobs.ExpireOrder, { orderId } satisfies ExpireOrderPayload, {
-    startAfter: ttlSeconds,
-    singletonKey: orderId,
-  });
+  // No singletonKey: this queue is 'standard', where it prevents nothing. A duplicate job is harmless,
+  // because expiring an order that is no longer pending changes nothing.
+  await boss.send(Jobs.ExpireOrder, { orderId } satisfies ExpireOrderPayload, { startAfter: ttlSeconds });
 }
 
 export interface OrderSummary {
@@ -212,7 +214,8 @@ function decodeCursor(cursor: string): { createdAt: string; id: string } {
   }
 }
 
-export type OrderAction = 'pay' | 'refund';
+/** pay: start a payment. continue_payment: go back to the bank for the payment already started. */
+export type OrderAction = 'pay' | 'continue_payment' | 'refund';
 
 export interface OrderDto {
   id: string;
@@ -250,7 +253,11 @@ export async function getOrder(id: string, db: Queryable = pool): Promise<OrderD
             subtotal_minor AS "subtotalMinor", discount_minor AS "discountMinor", vat_rate_bps AS "vatRateBps",
             vat_minor AS "vatMinor", total_minor AS "totalMinor", status, payment_status AS "paymentStatus",
             expires_at AS "expiresAt", paid_at AS "paidAt", refunded_at AS "refundedAt", created_at AS "createdAt",
-            (payment_status = 'pending' AND expires_at > now()) AS "canPay"
+            (payment_status = 'pending' AND expires_at > now()) AS "canPay",
+            (payment_status = 'processing' AND EXISTS (
+               SELECT 1 FROM payment_attempts a
+                WHERE a.order_id = orders.id AND a.status = 'processing' AND a.approval_expires_at > now()
+            )) AS "canContinue"
        FROM orders WHERE id = $1`,
     [id],
   );
@@ -271,11 +278,13 @@ export async function getOrder(id: string, db: Queryable = pool): Promise<OrderD
     [id],
   );
 
-  const { canPay, ...dto } = order;
+  const { canPay, canContinue, ...dto } = order;
   const availableActions: OrderAction[] = [];
   if (canPay) availableActions.push('pay'); // pending and still inside its 10 minutes
+  // Left the bank page without deciding: the same Pay call returns the live bank link (see startPayment).
+  if (canContinue) availableActions.push('continue_payment');
   if (dto.paymentStatus === 'paid') availableActions.push('refund');
-  // processing / refund_pending: nothing to do, the UI polls until the result arrives.
+  // refund_pending: nothing to do, the UI polls until the result arrives.
   return { ...dto, items: items.rows, paymentAttempts: attempts.rows, availableActions };
 }
 
@@ -297,8 +306,8 @@ export async function restockOrderItems(db: Queryable, orderId: string): Promise
 
 /**
  * Worker: expire one order if it is still unpaid. Idempotent: running it twice changes nothing the second time.
- * Only 'pending' orders expire: an order whose payment is 'processing' is waiting for the bank,
- * and is handled by the payment approval window instead (see payments.service.ts).
+ * Only 'pending' orders expire here. An order whose payment is 'processing' is waiting for the bank; its
+ * approval window ends at the same deadline, and timing the attempt out expires the order (payments.service.ts).
  * In the same transaction as the status change: stock is released and the abandoned count goes up by one,
  * so they happen exactly once, together with the expiry or not at all.
  */

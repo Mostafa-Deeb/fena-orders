@@ -37,5 +37,8 @@
     "priceList": { "gbpMinor": 2400, "eurMinor": 2800 } },
   { "id": "prd_013", "name": "Rattan Side Table", "shortDescription": "Hand-woven rattan, last one in stock",
     "inStock": 1, "allowSellingWhenOutOfStock": false, "category": "furniture",
-    "priceList": { "gbpMinor": 11900, "eurMinor": 13900 } }
+    "priceList": { "gbpMinor": 11900, "eurMinor": 13900 } },
+  { "id": "prd_014", "name": "Heritage Wall Clock", "shortDescription": "Brass and oak, sold in pounds only",
+    "inStock": 10, "allowSellingWhenOutOfStock": false, "category": null,
+    "priceList": { "gbpMinor": 5900 } }
 ]

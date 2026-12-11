@@ -6,7 +6,7 @@ export const Jobs = {
   SendOrderConfirmation: 'send-order-confirmation',
   /** Call the payment provider to refund one order (retried with backoff by pg-boss). */
   ProcessRefund: 'process-refund',
-  /** Cron safety net: expires overdue orders, times out unapproved payments, re-enqueues stuck emails. */
+  /** Cron safety net: expires overdue orders, times out unapproved payments, re-enqueues stuck emails and refunds. */
   Sweep: 'sweep',
 } as const;
 

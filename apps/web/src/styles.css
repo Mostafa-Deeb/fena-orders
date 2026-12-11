@@ -444,6 +444,7 @@ input::placeholder { color: var(--muted); opacity: .7; }
 .timeline-dot { width: .65rem; height: .65rem; border-radius: 50%; margin-top: .4rem; background: var(--muted); flex: none; }
 .is-succeeded .timeline-dot { background: var(--ok); }
 .is-failed .timeline-dot, .is-timed_out .timeline-dot { background: var(--danger); }
+.is-cancelled .timeline-dot { background: var(--muted); }
 .is-processing .timeline-dot { background: var(--warn); }
 
 /* ---------- orders list ---------- */

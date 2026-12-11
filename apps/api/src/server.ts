@@ -9,7 +9,8 @@ const server = createApp().listen(config.port, () => {
 });
 
 async function shutdown() {
-  server.close();
+  // Stop taking requests and let in-flight ones (e.g. a webhook transaction) finish before closing the pool.
+  await new Promise((resolve) => server.close(resolve));
   await stopBoss();
   await pool.end();
   process.exit(0);
