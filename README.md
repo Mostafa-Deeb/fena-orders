@@ -8,7 +8,7 @@ expire after 10 minutes, without depending on the browser.
 
 ## Run locally
 
-Requirements: Node 22.9+, Docker with Compose v2. Ports 3000 (API), 5173 (web) and 5434 (Postgres) must be
+Requirements: Node 22.13+ (or 24+), Docker with Compose v2. Ports 3000 (API), 5173 (web) and 5434 (Postgres) must be
 free; if 5173 is taken, set `WEB_URL` in `apps/api/.env` to the port Vite picks, so Pay redirects there.
 
 ```bash
@@ -16,15 +16,17 @@ npm install
 cp apps/api/.env.example apps/api/.env
 npm run db:up          # Postgres on localhost:5434 (+ fena_orders_test DB); waits until it is ready
 npm run db:migrate
-npm run db:seed        # customers + products from apps/api/src/db/seed-data
-# re-running db:seed resets stock to the seed values and ignores stock held by existing orders:
-# to start over, reset the database instead (npm run db:down, then db:up, db:migrate, db:seed)
+npm run db:seed        # sample customers + products from apps/api/src/db/seed-data
 
 # three terminals:
-npm run dev:api        # http://localhost:3000
-npm run dev:worker     # background jobs: expiry, emails, sweeper
-npm run dev:web        # http://localhost:5173
+npm run dev:api        # prints "API listening on http://localhost:3000"
+npm run dev:worker     # prints "Worker started" (expiry, emails, refunds, sweeper)
+npm run dev:web        # then open http://localhost:5173
 ```
+
+To start again with empty data: `npm run db:reset` (deletes the database volume, then runs db:up, db:migrate
+and db:seed). Don't re-run `db:seed` alone on a used database: it resets stock to the seed values and ignores
+stock held by existing orders.
 
 
 ## Using the app
