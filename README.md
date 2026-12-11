@@ -16,6 +16,8 @@ cp apps/api/.env.example apps/api/.env
 npm run db:up          # Postgres on localhost:5434 (+ fena_orders_test DB)
 npm run db:migrate
 npm run db:seed        # customers + products from apps/api/src/db/seed-data
+# re-running db:seed resets stock to the seed values and ignores stock held by existing orders:
+# to start over, reset the database instead (npm run db:down, then db:up, db:migrate, db:seed)
 
 # three terminals:
 npm run dev:api        # http://localhost:3000
@@ -23,7 +25,6 @@ npm run dev:worker     # background jobs: expiry, emails, sweeper
 npm run dev:web        # http://localhost:5173
 ```
 
-Tests: `npm test` runs the API tests (need `npm run db:up`) and the web component tests (`npm test -w apps/web`).
 
 ## Using the app
 
@@ -41,6 +42,8 @@ Open http://localhost:5173. The seed data (customers and products) is made up to
   webhook arrives.
 - Refunds and confirmation emails are processed by the worker, and the simulation fails about 30% of first
   attempts on purpose (see `.env`) to show retries, so a refund can take a minute.
+- The confirmation email is simulated: after a payment, it is printed in the **worker's terminal**
+  (`[email] -> olivia@example.com: Order confirmed: £551.02`) with the full order breakdown.
 - **Orders** lists the orders of the email you last placed an order with on this device, unpaid and expired
   ones included. A real shop would show them after you sign in; sign-in is out of scope here, so placing an
   order is how the shop knows it's you. Placing an order with another email switches to that customer.
@@ -71,6 +74,32 @@ Covered by the automated tests rather than by hand: duplicate and badly signed w
 succeeds after the order expired (refunded automatically), two customers buying the last item at the same
 moment, Pay racing the expiry job, refunds that time out after the provider refunded, and email retries.
 
+## Tests
+
+```bash
+npm test                 # everything: API tests (need `npm run db:up`) and web tests
+npm test -w apps/api     # API only
+npm test -w apps/web     # web only
+```
+
+The tests focus on what can lose money, oversell stock or leave an order in the wrong state:
+
+- **Pricing unit tests** (`apps/api/test/pricing.test.ts`): VAT after the discount, rounding half up, category
+  and expired coupons, currencies, merged duplicate lines, stock and quantity limits.
+- **API integration tests against a real Postgres** (`orders.api.test.ts`, `payments.api.test.ts`): the full
+  flows through HTTP, the queue and the database: idempotent order creation, expiry, payments and the signed
+  webhook (duplicates, failures, late payments refunded automatically), the bank approval window, emails
+  and refunds with retries, and listing one customer's orders with cursor pagination.
+- **Deterministic concurrency tests**: two customers buying the last item, and Pay racing the expiry job at
+  the deadline. Instead of hoping requests overlap, a test holds the row lock (or slows the simulated
+  provider) so both orderings are forced. Each one was checked by removing the protection it covers and
+  watching it fail.
+- **Web component tests** (`apps/web/src/**/*.test.tsx`): buttons only from `availableActions`, no double
+  submit, the same Idempotency-Key on retry, error messages, countdowns, the catalogue filters, and which
+  orders a customer can see.
+- **By hand in a real browser** (not automated): the scenarios in "Scenarios to try", on desktop and phone
+  widths. End-to-end browser tests (Playwright) are listed in [production readiness](docs/production-readiness.md).
+
 ## Project layout
 
 ```
@@ -92,7 +121,7 @@ docs/                architecture diagram and notes
 | GET  | /api/countries | Delivery countries with VAT rate and display currency (storefront "Deliver to" picker) |
 | GET  | /api/products | Browse products |
 | POST | /api/orders/quote | Price preview (review screen) |
-| POST | /api/orders | Create order. Optional `Idempotency-Key` header: a repeat returns the same order |
+| POST | /api/orders | Create order. Optional `Idempotency-Key` header: a repeat returns the same order, the same key for a different cart is refused (409). Optional `expectedTotalMinor`: refused with `price_changed` (409) if the total changed since the review. A £0 order is confirmed without a payment |
 | GET  | /api/orders | One customer's orders, newest first: `{ items, nextCursor }`. `?email=` required (there is no list of everyone's orders), `?limit=` 1-100 (default 20), `?cursor=` the previous page's `nextCursor` |
 | GET  | /api/orders/:id | Order details, statuses, attempts |
 | POST | /api/orders/:id/payments | Start a payment, returns the bank redirect URL (a repeat returns the same link) |
@@ -102,4 +131,9 @@ docs/                architecture diagram and notes
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
+- [Architecture](docs/architecture.md): production diagram, data model, key flows, and what is implemented,
+  simulated or needed for production
+- [Technical decisions and assumptions](docs/decisions.md): decisions, business assumptions, questions for the
+  Product Manager, known limitations
+- [Production readiness](docs/production-readiness.md): what deploying and operating it for real would take
+- [AI-assisted development](docs/ai-usage.md): how AI was used, with example prompts

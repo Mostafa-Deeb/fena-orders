@@ -12,6 +12,7 @@ import type { Customer, OrderQuote } from '../../domain/types.js';
 import { getBoss } from '../../queue/boss.js';
 import { Jobs, type ExpireOrderPayload } from '../../queue/jobs.js';
 import { findCustomerByEmail } from '../customers/customers.repository.js';
+import { createConfirmationOutboxRow, enqueueConfirmation } from '../notifications/notifications.service.js';
 import { findProducts } from '../products/products.repository.js';
 import type { CreateOrderBody } from './orders.schemas.js';
 
@@ -38,18 +39,26 @@ export async function createOrder(
   idempotencyKey?: string,
 ): Promise<{ order: OrderDto; created: boolean }> {
   if (idempotencyKey) {
-    const existing = await findByIdempotencyKey(idempotencyKey, body.email);
+    const existing = await findByIdempotencyKey(idempotencyKey, body);
     if (existing) return { order: existing, created: false };
   }
   const customer = await requireCustomer(body.email);
 
-  let orderId: string;
+  let created: { id: string; notificationId?: string };
   try {
-    orderId = await withTransaction(async (db) => {
+    created = await withTransaction(async (db) => {
       // Lock the product rows: a second order for the same products waits here until we commit,
       // then sees the reduced stock. This is what stops two customers buying the last item.
       const products = await findProducts(db, body.items.map((i) => i.productId), { forUpdate: true });
       const q = quoteOrder({ customer, products, lines: body.items, couponCode: body.couponCode });
+      // The customer reviewed a total; if a price changed since, don't charge them a different one.
+      if (body.expectedTotalMinor !== undefined && body.expectedTotalMinor !== q.totalMinor) {
+        throw new DomainError(
+          'price_changed',
+          'Prices changed since you reviewed your order. Please review it again before placing it.',
+          409,
+        );
+      }
 
       const { rows } = await db.query<{ id: string }>(
         `INSERT INTO orders (customer_id, customer_email, delivery_country, currency,
@@ -76,12 +85,24 @@ export async function createOrder(
         // Reserve stock. Back-order products may go below zero: that shows how many are owed.
         await db.query(`UPDATE products SET in_stock = in_stock - $2 WHERE id = $1`, [line.productId, line.quantity]);
       }
-      return id;
+
+      // Nothing to pay (e.g. a 100% coupon): a bank payment of 0 isn't possible, so the order is confirmed
+      // right away, counted as completed, and the confirmation email goes out like after a payment.
+      if (q.totalMinor === 0) {
+        await db.query(
+          `UPDATE orders SET payment_status = 'paid', status = 'confirmed', paid_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [id],
+        );
+        await db.query(`UPDATE customers SET completed_orders_count = completed_orders_count + 1 WHERE id = $1`, [customer.id]);
+        return { id, notificationId: await createConfirmationOutboxRow(db, id) };
+      }
+      return { id };
     });
   } catch (err) {
     // Two requests with the same key raced past the check above: the database let only one insert win.
     if (idempotencyKey && isUniqueViolation(err, 'orders_idempotency_key_key')) {
-      const existing = await findByIdempotencyKey(idempotencyKey, body.email);
+      const existing = await findByIdempotencyKey(idempotencyKey, body);
       if (existing) return { order: existing, created: false };
     }
     throw err;
@@ -89,24 +110,40 @@ export async function createOrder(
 
   // After commit, never inside the transaction. If this fails the order is still valid:
   // the sweeper expires overdue orders every minute, so expiry never depends on this job.
-  await scheduleExpiry(orderId, config.orderPaymentTtlSeconds).catch((err) =>
-    console.error(`[orders] could not schedule expiry for ${orderId}; the sweeper will handle it`, err),
-  );
+  const orderId = created.id;
+  if (created.notificationId) {
+    await enqueueConfirmation(created.notificationId).catch((err) =>
+      console.error(`[orders] could not enqueue the email for ${orderId}; the sweeper will retry`, err),
+    );
+  } else {
+    await scheduleExpiry(orderId, config.orderPaymentTtlSeconds).catch((err) =>
+      console.error(`[orders] could not schedule expiry for ${orderId}; the sweeper will handle it`, err),
+    );
+  }
   return { order: await getOrder(orderId), created: true };
 }
 
-/** The order created with this key, or undefined. The same key from a different customer is rejected. */
-async function findByIdempotencyKey(key: string, email: string): Promise<OrderDto | undefined> {
-  const { rows } = await pool.query<{ id: string; customer_email: string }>(
-    `SELECT id, customer_email FROM orders WHERE idempotency_key = $1`,
-    [key],
-  );
-  const row = rows[0];
-  if (!row) return undefined;
-  if (row.customer_email.toLowerCase() !== email.trim().toLowerCase()) {
-    throw new DomainError('idempotency_key_reused', 'This Idempotency-Key was already used for another order', 409);
+/**
+ * The order created with this key, or undefined. A key belongs to one request: reusing it for another
+ * customer, other items or another coupon is refused (409) rather than silently returning the wrong order.
+ */
+async function findByIdempotencyKey(key: string, body: CreateOrderBody): Promise<OrderDto | undefined> {
+  const { rows } = await pool.query<{ id: string }>(`SELECT id FROM orders WHERE idempotency_key = $1`, [key]);
+  if (!rows[0]) return undefined;
+  const order = await getOrder(rows[0].id);
+  if (!isSameRequest(order, body)) {
+    throw new DomainError('idempotency_key_reused', 'This Idempotency-Key was already used for a different order', 409);
   }
-  return getOrder(row.id);
+  return order;
+}
+
+/** Same customer, same items (duplicate lines added up, any order) and same coupon (any letter case). */
+function isSameRequest(order: OrderDto, body: CreateOrderBody): boolean {
+  if (order.customerEmail.toLowerCase() !== body.email.trim().toLowerCase()) return false;
+  if ((order.coupon?.code.toUpperCase() ?? null) !== (body.couponCode?.trim().toUpperCase() ?? null)) return false;
+  const wanted = new Map<string, number>();
+  for (const { productId, quantity } of body.items) wanted.set(productId, (wanted.get(productId) ?? 0) + quantity);
+  return order.items.length === wanted.size && order.items.every((i) => wanted.get(i.productId) === i.quantity);
 }
 
 export async function scheduleExpiry(orderId: string, ttlSeconds: number) {

@@ -5,18 +5,22 @@ flowchart TB
 
   subgraph Entry["Entry points"]
     CDN["CDN / static hosting<br/>React build"]
-    LB["Load balancer"]
+    CACHE["HTTP cache<br/>product and country lists"]:::later
+    LB["Load balancer<br/>+ WAF, rate limiting"]
   end
 
   subgraph App["Application - stateless, scaled horizontally"]
     API["API instances x N<br/>Node.js + Express<br/>orders, pricing, payments, webhooks"]
-    W["Worker instances x N<br/>order expiry, emails, refunds"]
+    W["Worker instances x N<br/>order expiry, emails, refunds<br/>retries with backoff"]
     S["Scheduler<br/>sweeper every minute<br/>(runs inside the worker locally)"]
   end
 
   subgraph Data
-    DB[("PostgreSQL<br/>orders, payment attempts, webhook events,<br/>refunds, email outbox")]
+    POOL["Connection pooler<br/>PgBouncer"]:::later
+    DB[("PostgreSQL primary<br/>orders, payment attempts, webhook events,<br/>refunds, email outbox")]
+    RR[("Read replica<br/>browsing, order history")]:::later
     Q[["Job queue<br/>pg-boss, stored in Postgres"]]
+    MQ[["Dedicated queue per job type<br/>SQS or RabbitMQ, dead-letter queues"]]:::later
   end
 
   subgraph External["External services - simulated locally"]
@@ -26,6 +30,7 @@ flowchart TB
   end
 
   OBS["Logs, metrics, alerts"]
+  NOTE["Dashed boxes: added when load requires"]:::later
 
   U -->|load app| CDN
   U -->|"REST /api over HTTPS"| LB
@@ -39,7 +44,16 @@ flowchart TB
   S -->|"every minute: sweep"| Q
   Q -->|"6. each job to exactly one worker"| W
   W -->|"conditional updates"| DB
-  W -->|"7. send email, retry with backoff"| ESP
-  W -->|"7. refund, retry with backoff"| PSP
+  W -->|"7. send email"| ESP
+  W -->|"7. refund"| PSP
   API -.-> OBS
   W -.-> OBS
+  U -.->|"product list"| CACHE
+  CACHE -.->|"cache miss"| LB
+  API -.->|"connections"| POOL
+  POOL -.-> DB
+  DB -.->|"replication"| RR
+  API -.->|"read-only queries"| RR
+  Q -.->|"replaced at high volume"| MQ
+
+  classDef later stroke-dasharray: 6 4,fill:#f8fafc,color:#475569

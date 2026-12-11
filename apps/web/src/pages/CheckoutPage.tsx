@@ -6,6 +6,7 @@ import { ProductArt } from '../components/ProductArt';
 import { QuantityStepper } from '../components/QuantityStepper';
 import { Totals } from '../components/Totals';
 import { useAsyncAction } from '../hooks/useAsyncAction';
+import { errorCode } from '../lib/errors';
 import { formatMoney, priceIn, withVat } from '../lib/format';
 import { useCart } from '../state/cart';
 import { useCountry } from '../state/country';
@@ -53,7 +54,18 @@ export function CheckoutPage() {
   });
 
   const place = useAsyncAction(async () => {
-    const order = await api.createOrder(request, keyFor(request));
+    let order;
+    try {
+      // The reviewed total goes with the order: if a price changed since, the API refuses instead of charging
+      // a different amount. The key stays tied to the request itself, so a retry still reuses it.
+      order = await api.createOrder({ ...request, expectedTotalMinor: quote?.totalMinor }, keyFor(request));
+    } catch (e) {
+      if (errorCode(e) === 'price_changed') {
+        const fresh = await api.quote(request).catch(() => null); // show the new prices to review
+        if (fresh) setQuoted({ request: requestJson, quote: fresh });
+      }
+      throw e;
+    }
     // Remember who ordered on this device, so "My orders" shows their orders, an expired one included.
     // A different email later replaces it: one customer at a time.
     customer.remember(request.email);

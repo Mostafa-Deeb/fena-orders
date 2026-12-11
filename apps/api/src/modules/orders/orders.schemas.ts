@@ -13,6 +13,8 @@ export const createOrderSchema = z.object({
     .min(1)
     .max(MAX_ORDER_LINES),
   couponCode: z.string().trim().min(1).optional(),
+  /** The total the customer saw on the review screen. If prices changed since, the order is refused. */
+  expectedTotalMinor: z.number().int().nonnegative().optional(),
 });
 export type CreateOrderBody = z.infer<typeof createOrderSchema>;
 

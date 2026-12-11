@@ -139,3 +139,25 @@ describe('Checkout: remembered customer', () => {
     expect(await screen.findByLabelText('Email')).toHaveValue('aoife@example.ie');
   });
 });
+
+describe('Checkout: prices that change after the review', () => {
+  beforeEach(() => {
+    vi.mocked(api.countries).mockResolvedValue(countries);
+    vi.mocked(api.products).mockResolvedValue([]);
+    vi.mocked(api.createOrder).mockReset();
+  });
+
+  it('sends the reviewed total, and on a price change shows the new total with an explanation', async () => {
+    vi.mocked(api.quote)
+      .mockResolvedValueOnce(quote) // the review the customer saw: £120.00
+      .mockResolvedValueOnce({ ...quote, totalMinor: 13200 }); // prices went up before they placed it
+    vi.mocked(api.createOrder).mockRejectedValueOnce(new ApiError(409, 'price_changed', 'Prices changed'));
+    const user = renderCheckout();
+
+    await user.click(await reviewAs(user, 'olivia@example.com'));
+
+    expect(vi.mocked(api.createOrder).mock.calls[0]![0]).toMatchObject({ expectedTotalMinor: 12000 });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/prices changed since you reviewed/i);
+    expect(screen.getByRole('button', { name: /place order · £132\.00/i })).toBeInTheDocument();
+  });
+});

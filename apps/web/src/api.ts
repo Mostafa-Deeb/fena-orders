@@ -46,6 +46,8 @@ export interface OrderRequest {
   email: string;
   items: CartLine[];
   couponCode?: string;
+  /** Sent when placing the order: the total the customer reviewed. */
+  expectedTotalMinor?: number;
 }
 
 export interface Coupon {

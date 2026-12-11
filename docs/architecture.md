@@ -5,17 +5,22 @@
 ![Production architecture](architecture.png)
 
 Source: [architecture.mmd](architecture.mmd) (Mermaid). The numbers on the arrows follow an order through the system.
+Dashed boxes are added only when load requires them (see [production-readiness.md](production-readiness.md)).
 
 | Component | Responsibility |
 |---|---|
 | React app | Browse products, checkout and review, orders list and details, order actions |
 | CDN / static hosting | Serves the built React files, so website traffic never competes with the API |
-| Load balancer | HTTPS, spreads requests across API instances, receives provider webhooks |
+| Load balancer | HTTPS, spreads requests across API instances, receives provider webhooks. WAF and rate limiting |
 | API (stateless, N instances) | Validation, pricing, order and payment state, webhook handling. Enqueues jobs after commit |
 | PostgreSQL | Source of truth. Conditional updates make every state change race-safe |
 | Job queue (pg-boss) | Delayed expiry jobs, email and refund jobs with retries and backoff |
 | Workers (N instances) | Order expiry, email delivery, refunds. Scaled separately from the API |
-| Scheduler | Every minute: expire overdue orders, time out unapproved payments, re-enqueue stuck emails |
+| Scheduler | Every minute: expire overdue orders, time out unapproved payments, re-enqueue stuck emails and refunds |
+| *HTTP cache* | Product and country lists, the same for every customer, cached for a short time |
+| *Connection pooler* | PgBouncer, keeps database connections under Postgres's limit as instances grow |
+| *Read replica* | Browsing and order history. Orders, payments and locks stay on the primary |
+| *Dedicated queue* | SQS or RabbitMQ per job type, with dead-letter queues, when jobs would load the database |
 | Payment provider + bank | Payment approval and the result webhook. Refunds |
 | Email provider | Delivers confirmation emails |
 

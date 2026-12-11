@@ -14,6 +14,7 @@ const MESSAGES: Record<string, string> = {
   order_expired: 'This order expired because it was not paid within 10 minutes. Please place a new order.',
   order_not_payable: 'This order cannot be paid right now.',
   order_not_refundable: 'This order cannot be refunded.',
+  price_changed: 'Prices changed since you reviewed your order. Please check the updated total and place it again.',
   idempotency_key_reused: 'Something went wrong placing your order. Please review it again.',
   validation_error: 'Some details are not valid. Please check the form.',
   network_error: 'Could not reach the server. Check your connection and try again.',

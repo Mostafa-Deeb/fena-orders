@@ -320,3 +320,82 @@ describe('GET /api/orders (pagination)', () => {
     }
   });
 });
+
+describe('edge cases found in review', () => {
+  it('a malformed JSON body is a 400, not a server error', async () => {
+    const res = await request(app).post('/api/orders').set('Content-Type', 'application/json').send('{bad');
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('invalid_json');
+  });
+
+  it('an Idempotency-Key reused for a different cart is refused, not answered with the first order', async () => {
+    const first = await request(app).post('/api/orders').set('Idempotency-Key', 'key-cart').send(oliviaOrder);
+    expect(first.status).toBe(201);
+    const other = await request(app).post('/api/orders').set('Idempotency-Key', 'key-cart')
+      .send({ ...oliviaOrder, items: [{ productId: 'prd_008', quantity: 1 }] });
+    expect(other.status).toBe(409);
+    expect(other.body.error).toBe('idempotency_key_reused');
+    expect(await countOrders()).toBe(1);
+  });
+
+  it('the same request with the key replays, even with lines split or reordered and the coupon in lower case', async () => {
+    const first = await request(app).post('/api/orders').set('Idempotency-Key', 'key-same').send(oliviaOrder);
+    const replay = await request(app).post('/api/orders').set('Idempotency-Key', 'key-same').send({
+      email: ' OLIVIA@example.com ',
+      couponCode: 'sofa20',
+      items: [{ productId: 'prd_003', quantity: 1 }, { productId: 'prd_001', quantity: 1 }, { productId: 'prd_003', quantity: 1 }],
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body.id).toBe(first.body.id);
+  });
+
+  it('refuses the order if the total changed since the customer reviewed it', async () => {
+    const quote = await request(app).post('/api/orders/quote').send(oliviaOrder);
+    await pool.query(`UPDATE products SET price_gbp_minor = price_gbp_minor + 100 WHERE id = 'prd_003'`); // price rise
+    const stale = await request(app).post('/api/orders').send({ ...oliviaOrder, expectedTotalMinor: quote.body.totalMinor });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error).toBe('price_changed');
+    expect(await countOrders()).toBe(0);
+    expect(await stockOf('prd_003')).toBe(25); // nothing reserved
+
+    const fresh = await request(app).post('/api/orders/quote').send(oliviaOrder);
+    const ok = await request(app).post('/api/orders').send({ ...oliviaOrder, expectedTotalMinor: fresh.body.totalMinor });
+    expect(ok.status).toBe(201);
+    expect(ok.body.totalMinor).toBe(fresh.body.totalMinor);
+  });
+
+  describe('an order with nothing to pay (100% coupon)', () => {
+    async function freeOrder() {
+      await pool.query(
+        `INSERT INTO discount_coupons (customer_id, code, expired, discount_percentage, category)
+         VALUES ('cus_001', 'FREE100', false, 100, NULL)`,
+      );
+      return request(app).post('/api/orders').send({ email: 'olivia@example.com', couponCode: 'FREE100', items: [{ productId: 'prd_003', quantity: 2 }] });
+    }
+
+    it('is confirmed at once without a bank payment, counted, and gets its confirmation email', async () => {
+      const before = await pool.query<{ n: number }>(`SELECT completed_orders_count AS n FROM customers WHERE id = 'cus_001'`);
+      const res = await freeOrder();
+      expect(res.status).toBe(201);
+      expect(res.body).toMatchObject({ totalMinor: 0, paymentStatus: 'paid', status: 'confirmed', availableActions: ['refund'] });
+      expect(res.body.paymentAttempts).toEqual([]);
+      const after = await pool.query<{ n: number }>(`SELECT completed_orders_count AS n FROM customers WHERE id = 'cus_001'`);
+      expect(after.rows[0]!.n).toBe(before.rows[0]!.n + 1);
+      const emails = await pool.query(`SELECT 1 FROM email_notifications WHERE order_id = $1`, [res.body.id]);
+      expect(emails.rowCount).toBe(1);
+      expect(await expireOrder(res.body.id)).toBe(false); // a paid order never expires
+    });
+
+    it('a refund completes at once and restocks, since there is no money to send back', async () => {
+      const { body: order } = await freeOrder();
+      expect(await stockOf('prd_003')).toBe(23);
+      const res = await request(app).post(`/api/orders/${order.id}/refund`);
+      expect(res.status).toBe(202);
+      const after = await request(app).get(`/api/orders/${order.id}`);
+      expect(after.body).toMatchObject({ paymentStatus: 'refunded', status: 'refunded' });
+      expect(await stockOf('prd_003')).toBe(25);
+      const refunds = await pool.query(`SELECT 1 FROM refunds WHERE order_id = $1`, [order.id]);
+      expect(refunds.rowCount).toBe(0);
+    });
+  });
+});

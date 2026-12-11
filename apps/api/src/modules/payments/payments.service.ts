@@ -231,7 +231,7 @@ export async function timeOutUnapprovedPayments(): Promise<number> {
  */
 export async function requestRefund(orderId: string): Promise<void> {
   const refundId = await withTransaction(async (db) => {
-    const { rows } = await db.query<{ paid_attempt_id: string }>(
+    const { rows } = await db.query<{ paid_attempt_id: string | null }>(
       `UPDATE orders SET payment_status = 'refund_pending', updated_at = now()
         WHERE id = $1 AND payment_status = 'paid'
         RETURNING paid_attempt_id`,
@@ -241,6 +241,16 @@ export async function requestRefund(orderId: string): Promise<void> {
       const { paymentStatus } = await loadPaymentState(db, orderId); // 404 if the order doesn't exist
       if (paymentStatus === 'refund_pending' || paymentStatus === 'refunded') return null; // already requested
       throw new DomainError('order_not_refundable', 'Only paid orders can be refunded', 409);
+    }
+    if (rows[0].paid_attempt_id === null) {
+      // A free order (nothing was paid): no money to send back, so it is refunded and restocked at once.
+      await db.query(
+        `UPDATE orders SET payment_status = 'refunded', status = 'refunded', refunded_at = now(), updated_at = now()
+          WHERE id = $1`,
+        [orderId],
+      );
+      await restockOrderItems(db, orderId);
+      return null;
     }
     // A unique index allows one customer refund per order: the database's last line of defence.
     return createRefund(db, orderId, rows[0].paid_attempt_id, 'customer_request');
